@@ -3,7 +3,7 @@ name: scout
 description: Fast codebase recon — explores files, finds patterns, maps architecture. Read-only, no bash tool
 tools: read, grep, find, ls
 model: vllm/qwen3.8-flash-next
-thinking: low
+thinking: medium
 system-prompt: append
 auto-exit: true
 ---
