@@ -1214,9 +1214,46 @@ interface ChainStepRecord {
   sessionId?: string;
 }
 
+/**
+ * A scope change the orchestrator sent to a chain while it was already running
+ * (`subagent_message({ …, propagate: true })`). The chain's own step records
+ * are NEVER rewritten by an amendment — `ChainStepRecord.task` stays exactly
+ * what the caller asked for — so the log below is the only place a mid-flight
+ * instruction lives, and the effective task of a step is rebuilt from
+ * task + previous output + amendments each time a step starts.
+ */
+interface ChainAmendment {
+  /** The orchestrator's text, trimmed. */
+  text: string;
+  /**
+   * 1-based index of the step that was running when this was recorded — or, for
+   * one recorded between steps (nothing running), the number of steps that had
+   * already started, which is 0 before the first step launches.
+   *
+   * The running step is read off the STEP RECORD's status, never off the row the
+   * message was steered to: `runChain` sets `status = "running"` in the same
+   * synchronous block that assembles that step's task, so a step already counts
+   * here by the time any tool call can reach it — which is what keeps a running
+   * step out of `amendedSteps` and out of the block. The same rule is what makes
+   * the first step's launch window correct, and what files a message steered to
+   * a stale row against whichever step record says `running`.
+   */
+  atStepIndex: number;
+  /** Name of that step, when it had one. */
+  atStepName?: string;
+}
+
 interface ActiveChain {
   name: string;
   steps: ChainStepRecord[];
+  /**
+   * Orchestrator scope changes recorded while the chain ran (see
+   * `ChainAmendment`). Append-only, and only ever appended to BEFORE the next
+   * step starts, so every amendment in the list at a step's start is one that
+   * predates it — which is why handing the whole list to `buildChainStepTask` is
+   * correct and a running step can never see one that arrived after it began.
+   */
+  amendments: ChainAmendment[];
   /** 1-based index of the currently running step; 0 when between steps. */
   currentStep: number;
   currentRunning: RunningSubagent | null;
@@ -1256,13 +1293,155 @@ interface ActiveChain {
 export function buildChainStepTask(
   task: string,
   previous: { agent: string; stepIndex: number; output: string } | null,
+  amendments?: ChainAmendment[] | null,
 ): string {
-  if (!previous || !previous.output.trim()) return task;
-  return (
-    `${task}\n\n` +
-    `## Output from previous step (step ${previous.stepIndex}: ${previous.agent})\n\n` +
-    previous.output
-  );
+  let text = task;
+  if (previous && previous.output.trim()) {
+    text =
+      `${text}\n\n` +
+      `## Output from previous step (step ${previous.stepIndex}: ${previous.agent})\n\n` +
+      previous.output;
+  }
+  const block = buildChainAmendmentBlock(amendments);
+  return block ? `${text}\n\n${block}` : text;
+}
+
+/**
+ * The `## Scope changes from the orchestrator` block: every amendment recorded
+ * on the chain so far, numbered in insertion order. Newlines inside one
+ * amendment are collapsed to spaces so a scope change stays ONE numbered item —
+ * the same flattening the live steer applies when it types the message into a
+ * pane, so the running step and the later steps read the same text.
+ *
+ * Returns "" when there is nothing to say (no amendments, or only blank ones),
+ * which is what makes an un-amended chain's task byte-for-byte what it was
+ * before this feature existed.
+ */
+function buildChainAmendmentBlock(amendments?: ChainAmendment[] | null): string {
+  const items = (Array.isArray(amendments) ? amendments : [])
+    .map((a) => (typeof a?.text === "string" ? flattenAmendmentText(a.text) : ""))
+    .filter((text) => text.length > 0);
+  if (items.length === 0) return "";
+  return [
+    `## Scope changes from the orchestrator`,
+    ``,
+    `These instructions were sent to the chain after it started and apply to this step and later ones;`,
+    `if two of them contradict each other, the later (higher-numbered) one is the one that stands:`,
+    ``,
+    ...items.map((text, i) => `${i + 1}. ${text}`),
+  ].join("\n");
+}
+
+/**
+ * One amendment as it appears inside a step's task: one line, no control
+ * characters. Newlines collapse to a single space the way `steerSubagent` flips
+ * them when it types the same message into a pane (each newline would submit a
+ * turn), and the control-character pass is the one `displayChainName` applies to
+ * every untrusted label — deliberately NOT copied from the pane path, because
+ * this text is read out of a task, not typed into a terminal, and an ESC or a
+ * bare CR surviving into a child's instructions is worse than a cosmetic space.
+ * The final collapse also folds the runs of spaces the control pass leaves
+ * behind, so the rendered line is the same text either way it arrived.
+ */
+function flattenAmendmentText(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Result of `recordChainAmendment` — discriminated so every caller ack can say
+ * exactly what happened instead of assuming the chain will see the text. Each
+ * member spells out the other members' keys as `?: undefined`: pi ships no
+ * tsconfig in this repo, and a build without `strictNullChecks` cannot narrow a
+ * `ok` discriminant, so both halves have to stay readable from either branch. */
+type RecordAmendmentResult =
+  | {
+      ok: true;
+      /** How many not-yet-started steps the change was queued for. */
+      amendedSteps: number;
+      /** Their names, when they have any (a generated step name only exists once the step starts). */
+      stepNames: string[];
+      amendment: ChainAmendment;
+      reason?: undefined;
+      error?: undefined;
+    }
+  | {
+      ok: false;
+      /** `nothing-pending` means the chain still runs but has no step left to start. */
+      reason: "empty-text" | "chain-finished" | "nothing-pending";
+      error: string;
+      amendedSteps?: undefined;
+      stepNames?: undefined;
+      amendment?: undefined;
+    };
+
+/**
+ * Record an orchestrator scope change on a running chain so every step that has
+ * NOT started yet receives it in its task (see `buildChainStepTask`).
+ *
+ * Nothing is sent here — steering the running step is the caller's job; this is
+ * the bookkeeping half, kept separate so it is unit-testable and so no caller
+ * can quietly record a change the chain will never read:
+ *  - blank text is rejected (an empty "scope change" would render as an empty
+ *    numbered item in a task the child has to obey);
+ *  - a finished chain is rejected (it has no later step at all);
+ *  - a still-running chain with NO pending step — the last step is the one that
+ *    runs — is rejected rather than recorded, because an amendment nothing can
+ *    read would only make the next ack able to lie.
+ *
+ * Which step the change is filed against is the step whose record says `running`
+ * (see `ChainAmendment.atStepIndex`); when nothing runs, the position is the
+ * number of steps that have already started.
+ */
+function recordChainAmendment(chain: ActiveChain, text: string): RecordAmendmentResult {
+  // Stored ALREADY flattened: the same string is re-read when a step starts, when
+  // the aggregate result is written, and in every ack, and only the first of
+  // those goes through `buildChainAmendmentBlock` — so the record itself is kept
+  // single-line and control-free (and text that is nothing but control bytes is
+  // rejected below, like any other blank).
+  const body = flattenAmendmentText(typeof text === "string" ? text : "");
+  if (!body) {
+    return {
+      ok: false,
+      reason: "empty-text",
+      error: "`message` is required to propagate a scope change to a chain's later steps.",
+    };
+  }
+  if (!chain || !Array.isArray(chain.steps) || chain.steps.length === 0) {
+    return { ok: false, reason: "chain-finished", error: "No active chain to amend." };
+  }
+  if (chain.finished) {
+    return {
+      ok: false,
+      reason: "chain-finished",
+      error: `Chain "${chain.name}" has already finished — it has no later step to amend.`,
+    };
+  }
+  const pending = chain.steps.filter((s) => s.status === "pending");
+  if (pending.length === 0) {
+    return {
+      ok: false,
+      reason: "nothing-pending",
+      error: `Chain "${chain.name}" has no step left to start — there is nothing to propagate to.`,
+    };
+  }
+  const running = chain.steps.find((s) => s.status === "running") ?? null;
+  const amendment: ChainAmendment = {
+    text: body,
+    // Between steps nothing has status "running"; the count of already-started
+    // steps is then the position the change was made at (0 = before step 1).
+    atStepIndex: running?.index ?? chain.steps.filter((s) => s.status !== "pending").length,
+    ...(running?.name ? { atStepName: running.name } : {}),
+  };
+  if (!Array.isArray(chain.amendments)) chain.amendments = [];
+  chain.amendments.push(amendment);
+  return {
+    ok: true,
+    amendedSteps: pending.length,
+    stepNames: pending.map((s) => s.name).filter((n): n is string => Boolean(n)),
+    amendment,
+  };
 }
 
 function truncateChainOutput(text: string, cap: number): string {
@@ -1475,6 +1654,22 @@ function formatChainPresentation(chain: ActiveChain): string {
   const skipped = chain.steps.filter((s) => s.status === "skipped").map((s) => s.agent);
   const tail: string[] = [];
   if (skipped.length > 0) tail.push(`Not run (chain stopped early): ${skipped.join(", ")}.`);
+  // A chain that ran under a mid-flight scope change must not look identical to
+  // one that did not: the amendments never rewrite a step's stored task, so this
+  // line is the only place the aggregate result can say that the chain's scope
+  // moved while it was running (a step's own section shows the summary the child
+  // returned, which does not mention why its scope changed).
+  const amendments = Array.isArray(chain.amendments) ? chain.amendments : [];
+  if (amendments.length > 0) {
+    const where = (a: ChainAmendment): string =>
+      a.atStepIndex >= 1
+        ? `after step ${a.atStepIndex}${a.atStepName ? ` (${a.atStepName})` : ""}`
+        : "before the first step";
+    tail.push(
+      `Scope changes recorded while the chain ran (${amendments.length}): ` +
+        amendments.map((a, i) => `${i + 1}. "${a.text}" (${where(a)})`).join(" "),
+    );
+  }
   const stepNames = chain.steps
     .filter((s) => s.name && s.sessionFile)
     .map((s) => `subagent_message({ name: "${s.name}", message: "…" })`);
@@ -1694,7 +1889,11 @@ async function runChain(
         // sentence. Which step failed is carried by the step's own state, not the text.
         throw new Error(stepNameConflict);
       }
-      const taskForStep = buildChainStepTask(step.task, previous);
+      // Amendments are read HERE, at the step's start, and never again for this
+      // step: an amendment can only ever be recorded before the next step begins,
+      // so the list is complete for this step and a step can never receive one
+      // that arrived after it started.
+      const taskForStep = buildChainStepTask(step.task, previous, chain.amendments);
       // A single-step chain is not a chain: no context is threaded, so the step
       // launches exactly like an ordinary spawn (no block, no env vars).
       const chainContext: SubagentChainContext | undefined =
@@ -2013,6 +2212,7 @@ function startChain(
       ...(s.cwd ? { cwd: s.cwd } : {}),
       status: "pending" as const,
     })),
+    amendments: [],
     currentStep: 0,
     currentRunning: null,
     startTime: Date.now(),
@@ -2118,6 +2318,19 @@ function getChainMapForSession(sessionId: string): Map<string, ActiveChain> {
     chainsBySession.set(sessionId, m);
   }
   return m;
+}
+
+/**
+ * Read-only variant of `getChainMapForSession`, for lookups only.
+ * `chainsBySession` is never pruned — a chain lives until the process ends — so
+ * the creating variant permanently retains an entry for every session id it is
+ * called with. That is the price of owning chains; it should not be paid by a
+ * plain lookup, which would grow the map for every session that ever calls
+ * `subagent_message`, chains or not. Never write through the result.
+ */
+const NO_CHAINS = new Map<string, ActiveChain>();
+function peekChainMapForSession(sessionId: string): Map<string, ActiveChain> {
+  return chainsBySession.get(sessionId) ?? NO_CHAINS;
 }
 
 // ── Widget management ──
@@ -3272,6 +3485,124 @@ function findChainByStepName(
 }
 
 /**
+ * The ACTIVE chain a running row is a step of, or null when the row belongs to
+ * no chain that still has work left.
+ *
+ * Two sources, in the same order `subagent_stop` uses them: the chain label
+ * stamped on the row at launch (a resumed chain step replays it from its
+ * loadout, so a step that finished and was resumed later is still recognised),
+ * and — because a ONE-step chain deliberately stamps nothing — the chains' own
+ * step records. A finished chain counts as "no chain": propagate forwards to
+ * steps that have not started, and a finished chain has none. Note what this can
+ * never return: a chain whose HANDLE merely collides with the row's name. Such
+ * a row is a plain spawn (a step may not take its own chain's handle), and
+ * `propagate` on it must not pretend to have reached a chain.
+ */
+function chainOfRunningRow(
+  sessionChains: Map<string, ActiveChain>,
+  running: RunningSubagent,
+): ActiveChain | null {
+  const handle = displayChainName(running.chainName ?? "");
+  const chain =
+    (handle ? sessionChains.get(handle) ?? null : null) ?? findChainByStepName(sessionChains, running.name);
+  return chain && !chain.finished ? chain : null;
+}
+
+/**
+ * Appended to any ack that queued a scope change on a chain which is already
+ * being stopped (`subagent_stop` set `cancelled`). The change IS recorded —
+ * nothing on this path decides whether the chain stops — but its remaining steps
+ * may never start, and an ack that promised a queue without saying so would be a
+ * half-truth. One constant because two acks need it: the steered one
+ * (`propagateAck`) and the between-steps one, which builds its own text.
+ */
+const CHAIN_STOPPING_CAVEAT = " Note: this chain is being stopped (subagent_stop), so those steps may never run.";
+
+/**
+ * The tail a `subagent_message` ack gets when the caller asked for
+ * `propagate: true` — one honest sentence about the SECOND half of that request
+ * (forwarding the same text to the chain's remaining steps), plus the `details`
+ * keys that say the same thing machine-readably (`propagated`, `amendedSteps`).
+ *
+ * Every outcome has to be expressible here, because "the steer worked" does NOT
+ * imply "the chain will see it":
+ *  - the message itself never arrived → nothing is recorded, so the caller
+ *    retries instead of believing the chain half-heard a scope change;
+ *  - the target is not a step of an active chain → the delivered message
+ *    stands, but there are no later chain steps, and the ack says so
+ *    (`propagated: false`) instead of failing silently;
+ *  - the chain has no step left to start (the last step is the one running) →
+ *    the same, with the chain named in the sentence;
+ *  - recorded → how many steps will see it, and their names when they have them.
+ *
+ * An ack never claims a propagation the child will not read, and `propagate`
+ * never retracts a message that already reached its target. A chain already
+ * marked cancelled gets `CHAIN_STOPPING_CAVEAT`.
+ */
+function propagateAck(
+  result: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> },
+  opts: {
+    chain: ActiveChain | null | undefined;
+    message: string | undefined;
+    /** True only when the message itself actually reached its target. */
+    delivered: boolean;
+  },
+): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } {
+  const head = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
+  // Derived once, from the chain itself, so both branches carry it: a chain that
+  // is being torn down will most likely never start the steps this text was
+  // queued for. (`stopChain` may also have already typed its STOP into the
+  // running step; nothing here undoes that, and nothing here can promise the
+  // later steps will run.)
+  const cancelledCaveat = opts.chain?.cancelled ? CHAIN_STOPPING_CAVEAT : "";
+  const withTail = (sentence: string, extra: Record<string, unknown>) => ({
+    ...result,
+    content: [{ type: "text" as const, text: head ? `${head}\n\n${sentence}` : sentence }],
+    details: { ...result.details, ...extra },
+  });
+
+  if (!opts.delivered) {
+    return withTail(
+      `Nothing was propagated: the message did not reach its target, so no scope change was recorded for any later chain step.`,
+      { propagated: false, amendedSteps: 0 },
+    );
+  }
+  if (!opts.chain) {
+    return withTail(
+      `Nothing was propagated: this target is not a step of an active chain, so there are no later chain steps to forward the message to.`,
+      { propagated: false, amendedSteps: 0 },
+    );
+  }
+  const recorded = recordChainAmendment(opts.chain, opts.message ?? "");
+  if (!recorded.ok) {
+    return withTail(`Nothing was propagated: ${recorded.error}`, {
+      propagated: false,
+      amendedSteps: 0,
+      propagateReason: recorded.reason,
+    });
+  }
+  const who = recorded.stepNames.length > 0 ? ` (${recorded.stepNames.join(", ")})` : "";
+  const plural = recorded.amendedSteps === 1 ? "step" : "steps";
+  return withTail(
+    `Propagated: the same text is queued as a scope change for the chain's remaining ${recorded.amendedSteps} ${plural}${who}, ` +
+      `and is appended to their tasks when they start.${cancelledCaveat}`,
+    {
+      propagated: true,
+      amendedSteps: recorded.amendedSteps,
+      chain: opts.chain.name,
+      // Where in the chain the change was filed. The steer ack otherwise says how
+      // MANY steps will read it but not from WHICH point, and `atStepIndex` is the
+      // one piece of the record a caller can act on (it is the step that had to be
+      // steered live instead). See the aggregate chain result, which lists the same
+      // position for every change the chain accumulated.
+      amendedAtStep: recorded.amendment.atStepIndex,
+      ...(recorded.stepNames.length > 0 ? { amendedStepNames: recorded.stepNames } : {}),
+      ...(opts.chain.cancelled ? { chainBeingStopped: true } : {}),
+    },
+  );
+}
+
+/**
  * The note for a `subagent_stop` that named a running PLAIN sub-agent whose name
  * happens to also be an active chain's handle — the same collision
  * `subagent_message` reports with `chainShadowNote` (resolution is running →
@@ -3521,6 +3852,11 @@ export const __test__ = {
   widgetIcon,
   // Chain internals (unit-test hooks)
   buildChainStepTask,
+  buildChainAmendmentBlock,
+  recordChainAmendment,
+  propagateAck,
+  chainOfRunningRow,
+  findChainByStepName,
   buildChainContextBlock,
   buildChainEnvParts,
   composeSystemPromptText,
@@ -4740,11 +5076,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "Steering a running subagent returns immediately with a local acknowledgement and does NOT, by itself, emit a new result. " +
         "Resuming is a fire-and-forget async call: when the resumed sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up. " +
         "DO NOT poll, sleep, tail logs, or read session files to detect completion — the harness handles delivery. " +
-        "DO NOT fabricate or assume results. After calling, either end your turn or work on other independent tasks.",
+        "DO NOT fabricate or assume results. After calling, either end your turn or work on other independent tasks. " +
+        "With `propagate: true` on a CHAIN target the same text also reaches every step of that chain that has not started yet: it is steered to the running step now AND recorded as a scope change that is appended to each remaining step's task when it starts. " +
+        "A step that is already running keeps the task it was launched with — propagation is forward-looking, and the running step only ever gets the live steer. " +
+        "Addressing an active chain that is BETWEEN steps also succeeds with the flag (nobody is steered; the change is recorded for the steps that have not started), and a resumed session propagates only when that session is a step of a chain that is still active. " +
+        "A FINISHED chain keeps its existing refusal — with or without the flag nothing is delivered to it. " +
+        "Any other target (a single spawn, or a resumed session that is not a step of an active chain) is delivered exactly as before, but nothing is propagated and the reply says so (`propagated: false`). " +
+        "A steer that fails records nothing either, so the same call can simply be retried. " +
+        "Off by default: without the flag nothing is ever recorded on a chain.",
       promptSnippet:
         "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
         "If a name matches both a running subagent and an active chain, the running subagent gets the message and the reply names the chain's current step. " +
         "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
+        "`propagate: true` additionally forwards the same text to every not-yet-started step of the addressed chain. " +
         "Do not poll or fabricate results.",
       parameters: Type.Object({
         name: Type.String({
@@ -4755,6 +5099,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           description:
             "The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.",
         }),
+        propagate: Type.Optional(
+          Type.Boolean({
+            description:
+              "Chain scopes only (default false). Steer the running chain step now AND record the same text as a chain-level scope change that is appended to the task of EVERY remaining step of that chain when it starts. " +
+              "Meaningful when the name addresses an active chain (a step running, or the chain between steps — with this flag a between-steps message succeeds by recording the change and steering nobody), a running sub-agent that is a step of an active chain, or a RESUMED session that is a step of an active chain. " +
+              "A finished chain keeps its refusal (nothing is delivered); for any other target the message is delivered as usual and nothing is propagated, which the reply states plainly (`propagated: false`). " +
+              "If the steer to the running step fails, nothing is recorded either — retry the call.",
+          }),
+        ),
       }),
 
       renderCall(args, theme) {
@@ -4768,6 +5121,23 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
       renderResult(result, _opts, theme) {
         const details = result.details as any;
+
+        // A propagated steer has to look different from a plain one on screen:
+        // the caller asked for a SECOND thing, and if the TUI prints only
+        // "message delivered" the scope change is invisible (same reasoning as
+        // `chainShadowed` below — what the reply says, the widget must show).
+        const propagation =
+          details?.propagated === true
+            ? "\n" +
+              theme.fg(
+                "accent",
+                `↳ scope change queued for ${details.amendedSteps ?? 0} later ` +
+                  `${(details.amendedSteps ?? 0) === 1 ? "step" : "steps"}` +
+                  (details.chainBeingStopped ? " — chain is being stopped" : ""),
+              )
+            : details?.propagated === false
+              ? "\n" + theme.fg("warning", "! nothing was propagated to later chain steps")
+              : "";
 
         if (details?.status === "steered") {
           // A shadowed name means the reply text carries a collision warning the
@@ -4784,7 +5154,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               " " +
               theme.fg("toolTitle", theme.bold(details.name ?? "subagent")) +
               theme.fg("dim", " — message delivered") +
-              warning,
+              warning +
+              propagation,
+            0,
+            0,
+          );
+        }
+
+        if (details?.status === "recorded") {
+          // A between-steps `propagate` is a SUCCESS with no steer behind it, so
+          // it must not fall through to the dim error-styled fallback.
+          return new Text(
+            theme.fg("success", "✓") +
+              " " +
+              theme.fg("toolTitle", theme.bold(details.chain ?? "chain")) +
+              theme.fg("dim", ` — no step running; scope change recorded for ${details.amendedSteps ?? 0} later ` +
+                `${(details.amendedSteps ?? 0) === 1 ? "step" : "steps"}`),
             0,
             0,
           );
@@ -4818,6 +5203,29 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return muxUnavailableResult();
         }
 
+        // `propagate` is read ONCE, here, so every branch below answers the same
+        // question the same way. Anything but an explicit `true` — including
+        // `undefined`, `false` and a non-boolean — keeps the pre-existing
+        // behaviour byte-for-byte, which is what makes the flag safe to default off.
+        //
+        // The invariant the reply shapes keep: `details.propagated` / `amendedSteps`
+        // appear on every answer that got as far as deciding what to propagate (a
+        // delivery, a chain refusal, a between-steps record). Answers that were
+        // refused before a target was addressed — no name, no tmux, an ambiguous
+        // name, a refused resume — keep their pre-existing `details.error` shape and
+        // carry no propagate keys, because there was nothing to propagate FROM.
+        const wantsPropagation = params.propagate === true;
+        // Read-only chain lookup for this session (see `peekChainMapForSession`).
+        // Every branch below only reads chains — the one write is
+        // `recordChainAmendment`, and it mutates a chain object it already found
+        // rather than adding a map entry — so this must not create the map.
+        // Hoisted because the running, chain and resume paths all need it: with a
+        // per-branch lookup the resume path was left reading `activeChains()`,
+        // which falls back to the most recently ACTIVE chain when this session has
+        // none, and could propagate an orchestrator's scope change into ANOTHER
+        // session's chain — the exact cross-session leak this feature must not have.
+        const sessionChains = peekChainMapForSession(ctx.sessionManager.getSessionId());
+
         // ── Steer a running subagent ──
         // A name that matches a currently-running subagent always steers it —
         // resolved through the SAME ambiguity-aware helper the steer itself
@@ -4841,7 +5249,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           // collision has to be VISIBLE, or the orchestrator believes it just
           // steered the chain. Hence a note on the returned text plus
           // details.chainShadowed (details.error keeps its meaning unchanged).
-          const shadow = getChainMapForSession(ctx.sessionManager.getSessionId()).get(requestedName);
+          const shadow = sessionChains.get(requestedName);
           if (shadow && !shadow.finished) {
             const head = typeof (steer.content[0] as { text?: string } | undefined)?.text === "string"
               ? (steer.content[0] as { text: string }).text
@@ -4850,29 +5258,127 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             // anything with details.error means nothing was delivered.
             const delivered = !steer.details?.error;
             const note = chainShadowNote(shadow, delivered);
-            return {
+            const shadowed = {
               content: [{ type: "text" as const, text: head ? `${head}\n\n${note}` : note }],
               details: { ...steer.details, chainShadowed: true },
             };
+            // The shadowing row is a plain spawn (a chain step can never take its
+            // own chain's handle), so there is nothing to propagate to and the
+            // ack has to say so rather than let the note imply otherwise.
+            return wantsPropagation
+              ? propagateAck(shadowed, {
+                  chain: chainOfRunningRow(sessionChains, runningMatch),
+                  message: params.message,
+                  delivered,
+                })
+              : shadowed;
           }
-          return steer;
+          return wantsPropagation
+            ? propagateAck(steer, {
+                chain: chainOfRunningRow(sessionChains, runningMatch),
+                message: params.message,
+                delivered: !steer.details?.error,
+              })
+            : steer;
         }
 
         // ── Message an active chain ──
         // A chain is not a running subagent itself — its steps are. A name
         // that matches an active chain is delivered to the chain's currently
         // running step, so the orchestrator can steer a chain by one handle.
-        const chain = getChainMapForSession(ctx.sessionManager.getSessionId()).get(requestedName);
+        const chain = sessionChains.get(requestedName);
         if (chain) {
           if (chain.finished) {
             const stepNames = chain.steps.map((s) => s.name).filter(Boolean).join(", ") || "(none recorded)";
             const err =
               `Chain "${requestedName}" has already finished — its aggregate result was delivered as a steer message. ` +
               `To continue working with one of its sessions, message a step by name: ${stepNames}.`;
-            return { content: [{ type: "text" as const, text: err }], details: { error: "chain finished" } };
+            // A propagate request on a finished chain must not half-succeed: the
+            // refusal above is the whole answer, and `details` says nothing was
+            // forwarded so no consumer has to parse the sentence.
+            return {
+              content: [{ type: "text" as const, text: err }],
+              details: {
+                error: "chain finished",
+                ...(wantsPropagation ? { propagated: false, amendedSteps: 0 } : {}),
+              },
+            };
           }
-          const current = chain.currentRunning;
+          // Which row may be steered is decided exactly the way `stopChain` decides
+          // it (see the note there): `currentRunning` is only cleared when the
+          // CHAIN ends, so in the gap between two steps — and for as long as the
+          // next step's launch is still awaiting its shell-ready delay — it names
+          // the row of the step that already exited. Typing into that pane is
+          // impossible and steering a dead row fails, so it must not be mistaken
+          // for "a step is running": only a row that IS the running step counts.
+          // Without the flag the pre-existing lookup (and its error text) stands
+          // unchanged, which is what makes `propagate` safe to default off.
+          const currentRecord = chain.currentStep >= 1 ? chain.steps[chain.currentStep - 1] : undefined;
+          const rowIsLive =
+            !!chain.currentRunning &&
+            currentRecord?.status === "running" &&
+            chain.currentRunning.name === currentRecord.name;
+          const current =
+            chain.currentRunning && (rowIsLive || !wantsPropagation) ? chain.currentRunning : null;
           if (!current) {
+            // Between steps there is nobody to steer, which used to make this a
+            // hard error. With `propagate` the request still has something it can
+            // do — record the scope change for the steps that have not started —
+            // so it SUCCEEDS and says plainly that no message was delivered to
+            // any live step. Without the flag the old error stands unchanged.
+            if (wantsPropagation) {
+              const recorded = recordChainAmendment(chain, params.message ?? "");
+              if (!recorded.ok) {
+                // `details.error` stays a short machine code (as it is on every
+                // other chain refusal — "chain finished", "chain between steps"),
+                // never a free-form sentence: consumers branch on the code and
+                // read the sentence out of `content`. `propagateReason` carries
+                // the precise reason, and the sentence stays in `content`.
+                const code =
+                  recorded.reason === "empty-text"
+                    ? "chain empty message"
+                    : recorded.reason === "chain-finished"
+                      ? "chain finished"
+                      : "chain nothing pending";
+                return {
+                  content: [{ type: "text" as const, text: recorded.error }],
+                  details: {
+                    error: code,
+                    chain: requestedName,
+                    propagated: false,
+                    amendedSteps: 0,
+                    propagateReason: recorded.reason,
+                  },
+                };
+              }
+              const who = recorded.stepNames.length > 0 ? ` (${recorded.stepNames.join(", ")})` : "";
+              const plural = recorded.amendedSteps === 1 ? "step" : "steps";
+              const caveat = chain.cancelled ? CHAIN_STOPPING_CAVEAT : "";
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text:
+                      `No step of chain "${requestedName}" is running right now, so nothing was steered. ` +
+                      `Propagated: your message is recorded as a scope change for the chain's remaining ${recorded.amendedSteps} ${plural}${who}, ` +
+                      `and is appended to their tasks when they start.${caveat}`,
+                  },
+                ],
+                details: {
+                  chain: requestedName,
+                  // `status` tells the renderer this is a success: the flag-off
+                  // between-steps answer has no `status` at all (it is an error),
+                  // and without a status of its own this result would render in
+                  // the same dim style as that refusal.
+                  status: "recorded",
+                  propagated: true,
+                  amendedSteps: recorded.amendedSteps,
+                  amendedAtStep: recorded.amendment.atStepIndex,
+                  ...(recorded.stepNames.length > 0 ? { amendedStepNames: recorded.stepNames } : {}),
+                  ...(chain.cancelled ? { chainBeingStopped: true } : {}),
+                },
+              };
+            }
             const err =
               `Chain "${requestedName}" is between steps right now; the aggregate result steer will arrive shortly. ` +
               `Try again in a moment, or wait for it.`;
@@ -4883,8 +5389,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             sendCommand,
             ctx.sessionManager.getSessionId(),
           );
-          if (steer.details?.error) return steer;
-          return {
+          if (steer.details?.error) {
+            return wantsPropagation
+              ? propagateAck(steer, { chain, message: params.message, delivered: false })
+              : steer;
+          }
+          const ack = {
             content: [
               {
                 type: "text" as const,
@@ -4895,6 +5405,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             ],
             details: { ...steer.details, chain: requestedName },
           };
+          return wantsPropagation
+            ? propagateAck(ack, { chain, message: params.message, delivered: true })
+            : ack;
         }
 
         // ── Resume a finished session by name ──
@@ -4944,11 +5457,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         for (const r of runningSubagents.values()) {
           if (resolve(r.sessionFile) === resolve(sessionPath)) {
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
-            return handleSubagentSteer(
+            const guarded = handleSubagentSteer(
               { name: r.name, message: params.message },
               sendCommand,
               ctx.sessionManager.getSessionId(),
             );
+            return wantsPropagation
+              ? propagateAck(guarded, {
+                  chain: chainOfRunningRow(sessionChains, r),
+                  message: params.message,
+                  delivered: !guarded.details?.error,
+                })
+              : guarded;
           }
         }
 
@@ -5152,8 +5672,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           });
 
-        return {
-          content: [{ type: "text", text: `Session "${name}" resumed.` }],
+        const resumed = {
+          content: [{ type: "text" as const, text: `Session "${name}" resumed.` }],
           details: {
             id,
             name,
@@ -5163,6 +5683,18 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             status: "started",
           },
         };
+        // A resume is a NEW run of that session, not a step of anything the driver
+        // is still driving — unless the resumed session is a step of a chain that
+        // is still active, in which case propagate is recorded on that chain like
+        // for any other chain-step target. Otherwise the launch stands and the ack
+        // says plainly that no chain step will read the text.
+        return wantsPropagation
+          ? propagateAck(resumed, {
+              chain: chainOfRunningRow(sessionChains, running),
+              message,
+              delivered: true,
+            })
+          : resumed;
       },
     });
 

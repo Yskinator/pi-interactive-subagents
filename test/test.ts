@@ -3134,11 +3134,14 @@ describe("tool registration", () => {
     const props = messageTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["message", "name"],
-      "only name/message should remain (sessionId dropped)",
+      ["message", "name", "propagate"],
+      "only name/message (plus the optional chain-scope propagate flag) should remain (sessionId dropped)",
     );
     assert.equal(props.message.type, "string");
     assert.equal(props.name.type, "string");
+    // `propagate` is the ONE optional knob: a chain-scope flag, off by default, so
+    // a call that omits it behaves exactly as it did before the flag existed.
+    assert.equal(props.propagate.type, "boolean");
     assert.deepEqual(
       messageTool.parameters.required?.slice().sort(),
       ["message", "name"],
@@ -3146,6 +3149,76 @@ describe("tool registration", () => {
     );
     assert.equal(props.sessionId, undefined, "sessionId should be removed");
     assert.equal(props.autoExit, undefined, "autoExit knob should be removed");
+  });
+
+  it("describes propagate accurately for every target it can be sent to", () => {
+    // The description IS the contract the orchestrator acts on, so the two
+    // claims it used to get wrong have to be stated correctly: a finished chain
+    // is REFUSED (its message is not "delivered without propagation"), and a
+    // resumed session is not automatically a no-propagation target.
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+    const text = `${messageTool.description}\n${messageTool.promptSnippet}\n${messageTool.parameters.properties.propagate.description}`;
+
+    assert.match(text, /not-yet-started|not started yet|remaining/i, "says what propagation does");
+    assert.match(text, /finished chain keeps its .*refus|finished chain.*refus/i, "a finished chain is refused");
+    assert.doesNotMatch(
+      text,
+      /\(a single spawn, a finished chain|finished chain, a resumed session\)/,
+      "a finished chain must not be listed among the targets that are delivered but not propagated",
+    );
+    assert.match(text, /resumed session[^.]*chain that is still active|is a step of an active chain/i,
+      "a resumed session CAN propagate, when it is a step of a live chain");
+    // Forward-looking only, and nothing is recorded when the steer failed.
+    assert.match(text, /already running keeps the task it was launched with|already running.*keeps/i);
+    assert.match(text, /nothing is recorded[^.]*retry|steer that fails records nothing/i);
+    assert.match(text, /[Oo]ff by default|default false/);
+  });
+
+  it("shows a propagation in the tool result, not only in the text the TUI hides", () => {
+    // The widget line is the only thing the orchestrator's operator sees. Before
+    // this, a propagated steer and a plain one rendered identically, and the
+    // between-steps success (which has no `status`) fell through to the dim
+    // error-styled fallback.
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+    const theme = {
+      fg(_color: string, text: string) {
+        return text;
+      },
+      bold(text: string) {
+        return text;
+      },
+    };
+    const render = (details: any) =>
+      messageTool
+        .renderResult({ content: [{ type: "text", text: "some reply" }], details }, {}, theme)
+        .render(200)
+        .join("\n")
+        .split("\n")
+        .map((line) => line.replace(/\s+$/, ""))
+        .join("\n");
+
+    const steered = render({ name: "worker", status: "steered", propagated: true, amendedSteps: 2, chain: "c-1" });
+    assert.match(steered, /✓ worker — message delivered/);
+    assert.match(steered, /↳ scope change queued for 2 later steps/);
+
+    const oneStep = render({ name: "worker", status: "steered", propagated: true, amendedSteps: 1 });
+    assert.match(oneStep, /queued for 1 later step$/m, "singular");
+
+    const stopping = render({ name: "worker", status: "steered", propagated: true, amendedSteps: 1, chainBeingStopped: true });
+    assert.match(stopping, /queued for 1 later step — chain is being stopped/);
+
+    const plain = render({ name: "worker", status: "steered" });
+    assert.equal(plain, "✓ worker — message delivered", "an un-flagged steer renders exactly as before");
+
+    const notPropagated = render({ name: "worker", status: "steered", propagated: false, amendedSteps: 0 });
+    assert.match(notPropagated, /! nothing was propagated to later chain steps/);
+
+    const recorded = render({ chain: "c-1", status: "recorded", propagated: true, amendedSteps: 1 });
+    assert.match(recorded, /^✓ c-1 — no step running; scope change recorded for 1 later step$/, "a success, not the error fallback");
   });
 
   it("no longer registers subagent_interrupt or subagent_resume", () => {
@@ -3297,6 +3370,246 @@ describe("subagent chain", () => {
       output: "   ",
     });
     assert.equal(task, "next step");
+  });
+
+  // ── orchestrator scope changes (subagent_message propagate) ──────────────
+  // A `propagate: true` message is recorded on the chain as an AMENDMENT and is
+  // appended to the task of every step that has not started. Two invariants the
+  // tests below hold: the caller's own step tasks are never rewritten, and a
+  // chain nobody amended is rendered exactly as it was before the flag existed.
+
+  /**
+   * A chain RECORD with no driver behind it — statuses and names supplied, so
+   * `recordChainAmendment` can be tested without launching anything. `task`
+   * doubles as a canary: nothing may rewrite it.
+   */
+  function chainRecord(
+    steps: Array<{ agent?: string; name?: string; status: string }>,
+    opts: { name?: string; finished?: boolean; cancelled?: boolean } = {},
+  ): any {
+    return {
+      name: opts.name ?? "amend-chain",
+      steps: steps.map((s, i) => ({
+        index: i + 1,
+        agent: s.agent ?? "worker",
+        task: `task ${i + 1}`,
+        ...(s.name ? { name: s.name } : {}),
+        status: s.status,
+      })),
+      amendments: [],
+      currentStep: 0,
+      currentRunning: null,
+      startTime: Date.now(),
+      finished: opts.finished ?? false,
+      aborted: false,
+      cancelled: opts.cancelled ?? false,
+      surfaceLost: false,
+      abortController: new AbortController(),
+    };
+  }
+
+  it("appends orchestrator scope changes after the previous-output block, numbered in order", () => {
+    // The fixtures below carry an `addedAt` the record no longer has, on purpose:
+    // the block renders from `text` alone, and a record that carries extra (or
+    // hand-written) fields must still render the same way.
+    const task = testApi.buildChainStepTask(
+      "apply the feedback",
+      { agent: "worker", stepIndex: 1, output: "## Changes Made\n- added X" },
+      [
+        { text: "only touch files under src/", atStepIndex: 1, atStepName: "worker", addedAt: 1 },
+        { text: "skip the migration work", atStepIndex: 1, addedAt: 2 },
+      ],
+    );
+    assert.ok(task.startsWith("apply the feedback"), "the step's own task still comes first");
+    assert.ok(
+      task.indexOf("## Output from previous step") < task.indexOf("## Scope changes from the orchestrator"),
+      "the hand-off block comes first, scope changes after it",
+    );
+    const block = task.slice(task.indexOf("## Scope changes from the orchestrator"));
+    assert.match(block, /apply to this step and later ones/);
+    assert.match(block, /^1\. only touch files under src\/$/m, "numbered from 1, in insertion order");
+    assert.match(block, /^2\. skip the migration work$/m);
+    assert.ok(block.indexOf("1. only touch") < block.indexOf("2. skip"));
+    // The bookkeeping (which step it was filed at, when) is for the orchestrator's
+    // acks, not something a child has to read.
+    assert.ok(!block.includes("atStepIndex") && !block.includes("addedAt"), "no record fields leak into the task");
+  });
+
+  it("omits the scope-change block when there is nothing to say (two-arg call unchanged)", () => {
+    const previous = { agent: "worker", stepIndex: 1, output: "OUT" };
+    // The legacy call shape is byte-identical, and so is every empty-amendments
+    // shape: absent, empty, blank-only, or a non-list.
+    assert.equal(testApi.buildChainStepTask("t", null), "t");
+    assert.equal(testApi.buildChainStepTask("t", previous), testApi.buildChainStepTask("t", previous, undefined));
+    assert.equal(testApi.buildChainStepTask("t", previous, []), testApi.buildChainStepTask("t", previous));
+    assert.equal(testApi.buildChainStepTask("t", null, []), "t");
+    assert.equal(testApi.buildChainStepTask("t", null, [{ text: "  \n ", atStepIndex: 1, addedAt: 0 }]), "t");
+    assert.ok(!testApi.buildChainStepTask("t", previous, []).includes("Scope changes"));
+  });
+
+  it("renders scope changes for a first step that has no previous output", () => {
+    const task = testApi.buildChainStepTask("implement X", null, [
+      { text: "use sqlite", atStepIndex: 0, addedAt: 5 },
+    ]);
+    assert.ok(task.startsWith("implement X\n\n## Scope changes from the orchestrator"), task);
+    assert.ok(!task.includes("Output from previous step"), "no hand-off block is invented");
+    assert.match(task, /^1\. use sqlite$/m);
+  });
+
+  it("keeps one scope change on one numbered line even when it arrives multi-line", () => {
+    const task = testApi.buildChainStepTask("t", null, [
+      { text: "use sqlite\nand skip the flaky test", atStepIndex: 1, addedAt: 0 },
+      { text: "second", atStepIndex: 1, addedAt: 1 },
+    ]);
+    // Flattened like a pane steer, so item 2 stays item 2.
+    assert.match(task, /^1\. use sqlite and skip the flaky test$/m);
+    assert.match(task, /^2\. second$/m);
+  });
+
+  it("strips control characters from a scope change instead of letting them into a task", () => {
+    // The task goes in as a `subagent --task` argument, but the same text also
+    // reaches a pane as a steer and is echoed back in acks and the chain
+    // presentation — so an embedded NUL, bell or ESC must not survive into any of
+    // them. (A steer flattens newlines and `displayChainName` strips control
+    // chars; a chain-scope message is text the caller could equally have steered,
+    // so the amendment gets both passes.)
+    const task = testApi.buildChainStepTask("t", null, [
+      { text: "ab\u0000\u0007\u001bcd ef", atStepIndex: 1 },
+      { text: "keep\t\r\nwords", atStepIndex: 1 },
+    ]);
+    const block = task.slice(task.indexOf("## Scope changes"));
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f]/.test(block), `control chars survived: ${JSON.stringify(block)}`);
+    assert.match(block, /^1\. ab cd ef$/m, "control bytes gone, the item stays one line");
+    assert.match(block, /^2\. keep words$/m, "tabs and CR flatten like the steer path does");
+
+    // A whitespace-only change is still nothing to say, control bytes included.
+    assert.equal(testApi.buildChainStepTask("t", null, [{ text: "\u0000\u0007  \n", atStepIndex: 1 }]), "t");
+
+    // And it is flattened where it is RECORDED, not only where the task block is
+    // rendered: the same string is re-read by the aggregate result and by every
+    // ack, which do not go through the block builder.
+    const chain = chainRecord([
+      { name: "worker", status: "running" },
+      { name: "reviewer", status: "pending" },
+    ]);
+    assert.equal(testApi.recordChainAmendment(chain, "a\u0000b\nc").ok, true);
+    assert.equal(chain.amendments[0].text, "a b c", "stored already flat and control-free");
+    const controlOnly = testApi.recordChainAmendment(chain, "\u0000\u0007\u001b");
+    assert.equal(controlOnly.ok, false, "control bytes alone are a blank message");
+    assert.equal(controlOnly.reason, "empty-text");
+    assert.equal(chain.amendments.length, 1, "and nothing was recorded for them");
+  });
+
+  it("records a scope change for every step that has not started, and rewrites no step task", () => {
+    const chain = chainRecord([
+      { agent: "worker", name: "worker", status: "completed" },
+      { agent: "reviewer", name: "reviewer", status: "running" },
+      { agent: "worker", name: "finalize", status: "pending" },
+      { agent: "scout", name: "verify", status: "pending" },
+    ]);
+    const recorded = testApi.recordChainAmendment(chain, "  only touch src/  \n");
+    assert.equal(recorded.ok, true);
+    assert.equal(recorded.amendedSteps, 2, "the running step and the finished one are not counted");
+    assert.deepEqual(recorded.stepNames, ["finalize", "verify"]);
+    assert.equal(chain.amendments.length, 1);
+    assert.equal(chain.amendments[0].text, "only touch src/", "trimmed before it is stored");
+    assert.equal(chain.amendments[0].atStepIndex, 2, "filed against the step that was running");
+    assert.equal(chain.amendments[0].atStepName, "reviewer");
+    assert.equal(chain.steps[0].task, "task 1", "the caller's step prompts stay untouched");
+    assert.equal(chain.steps[2].task, "task 3");
+    // And the pending step is the one that will read it.
+    assert.match(testApi.buildChainStepTask(chain.steps[2].task, null, chain.amendments), /1\. only touch src\//);
+  });
+
+  it("counts skipped, cancelled and failed steps as gone, not pending", () => {
+    const chain = chainRecord([
+      { name: "worker", status: "completed" },
+      { name: "reviewer", status: "running" },
+      { name: "finalize", status: "skipped" },
+      { name: "verify", status: "cancelled" },
+      { name: "extra", status: "failed" },
+    ]);
+    const recorded = testApi.recordChainAmendment(chain, "nobody will run this");
+    assert.equal(recorded.ok, false);
+    assert.equal(recorded.reason, "nothing-pending");
+    assert.equal(chain.amendments.length, 0, "a change nothing can read is not recorded at all");
+  });
+
+  it("refuses blank text, and a chain that has already finished", () => {
+    const chain = chainRecord([{ name: "worker", status: "running" }, { name: "reviewer", status: "pending" }]);
+    for (const blank of ["", "   ", "\n\t ", undefined, null]) {
+      const recorded = testApi.recordChainAmendment(chain, blank as any);
+      assert.equal(recorded.ok, false, `${JSON.stringify(blank)} must not be recorded`);
+      assert.equal(recorded.reason, "empty-text");
+      assert.match(recorded.error, /`message` is required/);
+    }
+    assert.equal(chain.amendments.length, 0);
+
+    const done = chainRecord([{ status: "completed" }, { status: "completed" }], { finished: true });
+    const late = testApi.recordChainAmendment(done, "too late");
+    assert.equal(late.ok, false);
+    assert.equal(late.reason, "chain-finished");
+    assert.equal(done.amendments.length, 0);
+  });
+
+  it("files a between-steps change at the position the chain had reached", () => {
+    const chain = chainRecord([
+      { name: "worker", status: "completed" },
+      { name: "reviewer", status: "completed" },
+      { name: "finalize", status: "pending" },
+    ]);
+    const recorded = testApi.recordChainAmendment(chain, "narrow the scope");
+    assert.equal(recorded.ok, true);
+    assert.equal(recorded.amendedSteps, 1);
+    assert.equal(chain.amendments[0].atStepIndex, 2, "two steps had already started, none is running");
+    assert.equal(chain.amendments[0].atStepName, undefined, "no running step to name");
+
+    // Before the first step starts there is no position at all — 0.
+    const fresh = chainRecord([{ name: "worker", status: "pending" }]);
+    assert.equal(testApi.recordChainAmendment(fresh, "early change").ok, true);
+    assert.equal(fresh.amendments[0].atStepIndex, 0);
+  });
+
+  it("says in the aggregate result which scope changes the chain ran under", () => {
+    // The amendments never rewrite a step's stored task, so without this line a
+    // chain that changed scope mid-flight would present exactly like one that did
+    // not — and the orchestrator reads the aggregate result, not the log.
+    const chain = chainRecord([
+      { name: "worker", status: "completed" },
+      { name: "reviewer", status: "running" },
+      { name: "finalize", status: "pending" },
+    ]);
+    testApi.recordChainAmendment(chain, "only touch src/");
+    testApi.recordChainAmendment(chain, "skip the migration work");
+    // …the chain then runs to its end.
+    chain.steps[1].status = "completed";
+    chain.steps[2].status = "completed";
+    chain.finished = true;
+    chain.finishedAt = Date.now();
+    const presentation = testApi.formatChainPresentation(chain);
+    assert.match(presentation, /Scope changes recorded while the chain ran \(2\)/);
+    assert.match(presentation, /1\. "only touch src\/" \(after step 2 \(reviewer\)\)/);
+    assert.match(presentation, /2\. "skip the migration work" \(after step 2 \(reviewer\)\)/);
+
+    // A chain that never moved is unchanged — no empty section, no heading.
+    const plain = chainRecord([{ name: "worker", status: "completed" }]);
+    plain.finished = true;
+    assert.ok(!testApi.formatChainPresentation(plain).includes("Scope changes"), "no line when nothing was recorded");
+
+    // With a stopped tail as well, each tail line appears EXACTLY ONCE (both are
+    // appended to the same `tail` list, and a duplicated "Not run" line reads as
+    // though more steps were skipped than there are).
+    const stopped = chainRecord([
+      { name: "worker", status: "completed" },
+      { name: "reviewer", status: "skipped" },
+      { name: "finalize", status: "pending" },
+    ]);
+    stopped.cancelled = true;
+    testApi.recordChainAmendment(stopped, "narrow it down");
+    stopped.finished = true;
+    const stoppedText = testApi.formatChainPresentation(stopped);
+    assert.equal((stoppedText.match(/Not run \(chain stopped early\)/g) ?? []).length, 1);
+    assert.equal((stoppedText.match(/Scope changes recorded while the chain ran/g) ?? []).length, 1);
   });
 
   // ── buildChainContextBlock: the step's position, as a system-prompt block ──
@@ -4421,6 +4734,490 @@ describe("subagent chain", () => {
       releaseGate?.();
       testApi.chainHooks.runStep = original;
       testApi.runningSubagents.clear();
+    }
+  });
+
+  // ── propagate: a scope change that also reaches the steps not yet run ──
+  // These go through the real `subagent_message.execute` and the real chain
+  // driver, with `chainHooks.runStep` stubbed as everywhere else in this suite.
+  // Delivery is steered through the `.ask-reply` sidecar (a step parked in
+  // `ask_question`), because a unit test has no pane to type into — the reply
+  // file is the proof the message actually reached the running step.
+
+  /**
+   * Park a fake running row in `ask_question` so a steer is answered by writing
+   * `${sessionFile}.ask-reply` instead of `tmux send-keys`.
+   */
+  function parkInAskQuestion(row: any): void {
+    writeFileSync(`${row.sessionFile}.ask`, JSON.stringify({ askedAt: 111, question: "which db?" }), "utf8");
+  }
+
+  /** What the parked step was actually replied with (its reply sidecar). */
+  function readAskReply(row: any): string {
+    const raw = readFileSync(`${row.sessionFile}.ask-reply`, "utf8");
+    try {
+      return JSON.parse(raw).text;
+    } catch {
+      return raw;
+    }
+  }
+
+  it("propagates a scope change to the step that has not started while the running step keeps its own task", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const subagentTool = registeredTools.find((tool) => tool.name === "subagent");
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((r) => (releaseGate = r));
+    const launched: Array<{ name: string; task: string; row: any }> = [];
+    const original = testApi.chainHooks.runStep;
+    testApi.chainHooks.runStep = async (step: any, _ctx: any, parentArtifactDir: any, _pi: any, signal: AbortSignal, hooks: any) => {
+      const row = makeFakeRunning(step.name);
+      hooks.onLaunched(row);
+      testApi.runningSubagents.set(row.id, row);
+      registerName(parentArtifactDir, step.name, { sessionFile: row.sessionFile, sessionId: null });
+      launched.push({ name: step.name, task: step.task, row });
+      if (step.agent === "worker") parkInAskQuestion(row);
+      await Promise.race([
+        gate,
+        new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true })),
+      ]);
+      testApi.runningSubagents.delete(row.id);
+      return { name: step.name, summary: `SUMMARY-${step.agent}`, exitCode: 0, elapsed: 1 };
+    };
+    try {
+      await subagentTool.execute(
+        "call-1",
+        {
+          name: "amend-chain",
+          chain: [
+            { agent: "worker", task: "implement X" },
+            { agent: "reviewer", task: "review it" },
+          ],
+        },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      const chain = testApi.getChainMapForSession(sessionId).get("amend-chain");
+      for (let i = 0; i < 50 && chain.currentStep === 0; i++) await chainSleep(10);
+      assert.equal(chain.currentStep, 1, "step 1 is running");
+
+      const result = await messageTool.execute(
+        "call-2",
+        { name: "amend-chain", message: "use sqlite; no migrations", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      assert.ok(!result.details?.error, JSON.stringify(result.details));
+      // Both halves of the request are reported: steered now, queued for later.
+      assert.match(result.content[0].text, /Message delivered to chain "amend-chain" \(step 1\/2: worker\)/);
+      assert.match(
+        result.content[0].text,
+        /Propagated: the same text is queued as a scope change for the chain's remaining 1 step/,
+      );
+      assert.equal(result.details.propagated, true);
+      assert.equal(result.details.amendedSteps, 1);
+      // The remaining step is not named: a GENERATED step name only exists from
+      // the moment its step starts, so mid-chain there is nothing honest to name
+      // it yet. An explicitly named step IS named — see the chainRecord tests.
+      assert.equal(result.details.amendedStepNames, undefined);
+      assert.equal(result.details.chain, "amend-chain");
+
+      // The steer itself landed (reply sidecar), and the RUNNING step's task is
+      // untouched: it was built before the change existed and is never rebuilt.
+      assert.equal(readAskReply(launched[0].row), "use sqlite; no migrations");
+      assert.equal(launched[0].task, "implement X", "a step never sees a change that arrived after it started");
+      assert.equal(chain.amendments.length, 1);
+
+      releaseGate();
+      for (let i = 0; i < 50 && launched.length < 2; i++) await chainSleep(10);
+      assert.equal(launched.length, 2, "step 2 started");
+      assert.match(
+        launched[1].task,
+        /^review it\n\n## Output from previous step \(step 1: worker\)/,
+        "the automatic hand-off is unchanged",
+      );
+      assert.ok(
+        launched[1].task.indexOf("## Output from previous step") < launched[1].task.indexOf("## Scope changes"),
+        "the scope-change block is appended after the hand-off",
+      );
+      assert.match(launched[1].task, /^1\. use sqlite; no migrations$/m);
+
+      for (let i = 0; i < 50 && !chain.finished; i++) await chainSleep(10);
+      assert.ok(chain.finished, "the chain still runs to its end");
+    } finally {
+      releaseGate?.();
+      testApi.chainHooks.runStep = original;
+      testApi.runningSubagents.clear();
+    }
+  });
+
+  it("records a between-steps scope change instead of failing, and steers nobody", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    // A chain whose step 1 is finished and whose step 2 has not started — the
+    // gap `subagent_message` used to answer with a hard error.
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "completed" }, { agent: "reviewer", name: "reviewer", status: "pending" }],
+      { name: "between-chain" },
+    );
+    testApi.getChainMapForSession(sessionId).set("between-chain", chain);
+
+    // Without the flag the old refusal stands, byte for byte.
+    const plain = await messageTool.execute(
+      "call-1",
+      { name: "between-chain", message: "hurry up" },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    assert.equal(plain.details?.error, "chain between steps");
+    assert.match(plain.content[0].text, /is between steps right now/);
+    assert.equal(plain.details?.propagated, undefined, "no propagate keys when the flag was not sent");
+    assert.equal(chain.amendments.length, 0, "an un-flagged message records nothing");
+
+    // With it, the request SUCCEEDS: nothing is steered, everything remaining is
+    // told about the change.
+    const result = await messageTool.execute(
+      "call-2",
+      { name: "between-chain", message: "focus on the parser", propagate: true },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    assert.ok(!result.details?.error, JSON.stringify(result.details));
+    assert.match(result.content[0].text, /No step of chain "between-chain" is running right now, so nothing was steered/);
+    assert.match(result.content[0].text, /remaining 1 step \(reviewer\)/);
+    assert.equal(result.details.propagated, true);
+    assert.equal(result.details.amendedSteps, 1);
+    assert.equal(chain.amendments.length, 1);
+    assert.equal(chain.amendments[0].atStepIndex, 1, "filed at the position the chain had reached");
+
+    // A blank message cannot be propagated — and the failure says so instead of
+    // quietly recording nothing.
+    const blank = await messageTool.execute(
+      "call-3",
+      { name: "between-chain", message: "   ", propagate: true },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    assert.equal(blank.details?.propagated, false);
+    assert.equal(blank.details?.amendedSteps, 0);
+    assert.match(blank.content[0].text, /`message` is required/);
+    // `details.error` stays a short code like every other chain refusal, so a
+    // consumer can branch on it without parsing the sentence out of `content`.
+    assert.equal(blank.details?.error, "chain empty message");
+    assert.equal(blank.details?.propagateReason, "empty-text");
+    assert.equal(chain.amendments.length, 1, "the blank attempt recorded nothing");
+  });
+
+  it("says so plainly when an active chain has no step left to start", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    // Every step has started; the chain is still "active" only because its last
+    // step has not been wound up yet. A change recorded here could be read by
+    // nobody, so it is refused — with a code, not a sentence, in `details`.
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "completed" }, { agent: "reviewer", name: "reviewer", status: "cancelled" }],
+      { name: "last-step-chain" },
+    );
+    testApi.getChainMapForSession(sessionId).set("last-step-chain", chain);
+
+    const result = await messageTool.execute(
+      "call-1",
+      { name: "last-step-chain", message: "one more thing", propagate: true },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    assert.equal(result.details?.error, "chain nothing pending");
+    assert.equal(result.details?.propagateReason, "nothing-pending");
+    assert.equal(result.details?.propagated, false);
+    assert.match(result.content[0].text, /no step left to start/);
+    assert.equal(chain.amendments.length, 0, "nothing is recorded that no step could read");
+  });
+
+  it("records a mid-launch scope change against the step that is starting, not the one that exited", async () => {
+    // `chain.currentRunning` is only cleared when the CHAIN ends, so while a step
+    // is mid-LAUNCH (the real launch awaits a shell-ready delay before it can
+    // register a row) it still names the row of the step that already exited — a
+    // row that no longer exists, so steering it cannot work. Answering a
+    // `propagate` request with "nothing was propagated" there would be wrong
+    // twice over: the chain IS active, and the step being launched already had
+    // its task built. Regression test for the between-steps gate reusing
+    // `stopChain`'s liveness check instead of trusting `currentRunning`.
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const subagentTool = registeredTools.find((tool) => tool.name === "subagent");
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    let releaseStep1!: () => void;
+    let releaseStep2!: () => void;
+    const gate1 = new Promise<void>((r) => (releaseStep1 = r));
+    const gate2 = new Promise<void>((r) => (releaseStep2 = r));
+    const launched: Array<{ name: string; task: string }> = [];
+    const original = testApi.chainHooks.runStep;
+    testApi.chainHooks.runStep = async (step: any, _ctx: any, parentArtifactDir: any, _pi: any, _signal: AbortSignal, hooks: any) => {
+      launched.push({ name: step.name, task: step.task });
+      if (step.agent === "worker") {
+        const row = makeFakeRunning(step.name);
+        hooks.onLaunched(row);
+        testApi.runningSubagents.set(row.id, row);
+        registerName(parentArtifactDir, step.name, { sessionFile: row.sessionFile, sessionId: null });
+        await gate1;
+        // The row leaves the map exactly as `watchSubagent` removes it — while
+        // `chain.currentRunning` keeps pointing at it.
+        testApi.runningSubagents.delete(row.id);
+        return { name: step.name, summary: "SUMMARY-worker", exitCode: 0, elapsed: 1 };
+      }
+      // Step 2: mid-launch. Nothing registered yet, and no `onLaunched` call —
+      // this is the window `launchSubagent`'s shell-ready delay creates.
+      await gate2;
+      return { name: step.name, summary: `SUMMARY-${step.agent}`, exitCode: 0, elapsed: 1 };
+    };
+    try {
+      await subagentTool.execute(
+        "call-1",
+        {
+          name: "mid-launch",
+          chain: [
+            { agent: "worker", task: "implement X" },
+            { agent: "scout", task: "map the tests" },
+            { agent: "reviewer", task: "review it" },
+          ],
+        },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      const chain = testApi.getChainMapForSession(sessionId).get("mid-launch");
+      for (let i = 0; i < 50 && launched.length < 1; i++) await chainSleep(10);
+      releaseStep1();
+      for (let i = 0; i < 50 && launched.length < 2; i++) await chainSleep(10);
+      assert.equal(launched.length, 2, "step 2 has begun its launch");
+      assert.equal(chain.currentStep, 2);
+      assert.equal(
+        chain.currentRunning?.name,
+        launched[0].name,
+        "precondition: currentRunning is still the step that already exited",
+      );
+      assert.equal(testApi.runningSubagents.size, 0, "and that row is gone from the running map");
+
+      const result = await messageTool.execute(
+        "call-2",
+        { name: "mid-launch", message: "only touch src/", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      // A second change before the same step starts: both accumulate, in order.
+      const second = await messageTool.execute(
+        "call-3",
+        { name: "mid-launch", message: "skip the migration work", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      assert.ok(!result.details?.error, JSON.stringify(result.details));
+      assert.doesNotMatch(result.content[0].text, /Nothing was propagated/);
+      assert.equal(result.details.propagated, true);
+      assert.equal(result.details.amendedSteps, 1, "only step 3 has not started yet");
+      assert.equal(result.details.status, "recorded", "a success, not the between-steps error shape");
+      assert.equal(second.details.propagated, true);
+      assert.equal(second.details.amendedSteps, 1, "the same one remaining step reads both changes");
+      assert.equal(chain.amendments.length, 2, "both accumulated");
+      assert.equal(chain.amendments[0].atStepIndex, 2, "filed at the step that is starting");
+      assert.equal(result.details.amendedAtStep, 2, "and the ack says so");
+
+      // The step whose task was already built does NOT get it; the next one does.
+      assert.ok(!launched[1].task.includes("Scope changes"), "a task already built is never rewritten");
+      releaseStep2();
+      for (let i = 0; i < 50 && launched.length < 3; i++) await chainSleep(10);
+      assert.equal(launched.length, 3, "step 3 started");
+      assert.match(launched[2].task, /^1\. only touch src\/$/m);
+      assert.match(launched[2].task, /^2\. skip the migration work$/m, "in the order they were sent");
+      assert.match(
+        launched[2].task.replace(/\s+/g, " "),
+        /if two of them contradict each other, the later \(higher-numbered\) one is the one that stands/,
+        "two changes that collide have to say which one wins",
+      );
+    } finally {
+      releaseStep1?.();
+      releaseStep2?.();
+      testApi.chainHooks.runStep = original;
+      testApi.runningSubagents.clear();
+    }
+  });
+
+  it("says so when propagating on a chain that is being stopped", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "completed" }, { agent: "reviewer", name: "reviewer", status: "pending" }],
+      { name: "cancelling-chain" },
+    );
+    chain.cancelled = true;
+    testApi.getChainMapForSession(sessionId).set("cancelling-chain", chain);
+
+    const result = await messageTool.execute(
+      "call-1",
+      { name: "cancelling-chain", message: "switch to sqlite", propagate: true },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    // The change IS recorded — nothing here decides whether the chain stops — but
+    // an ack that promised a queue without saying the steps may never run would
+    // be a half-truth.
+    assert.ok(!result.details?.error, JSON.stringify(result.details));
+    assert.equal(result.details.propagated, true);
+    assert.equal(chain.amendments.length, 1, "still recorded");
+    assert.match(result.content[0].text, /being stopped \(subagent_stop\), so those steps may never run/);
+    assert.equal(result.details.chainBeingStopped, true);
+  });
+
+  it("does not half-succeed a propagate request on a finished chain", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "completed" }, { agent: "reviewer", name: "reviewer", status: "completed" }],
+      { name: "done-chain", finished: true },
+    );
+    chain.finishedAt = Date.now();
+    testApi.getChainMapForSession(sessionId).set("done-chain", chain);
+
+    const result = await messageTool.execute(
+      "call-1",
+      { name: "done-chain", message: "one more thing", propagate: true },
+      undefined,
+      undefined,
+      mockCtx(),
+    );
+    assert.equal(result.details?.error, "chain finished");
+    assert.match(result.content[0].text, /has already finished/);
+    assert.equal(result.details?.propagated, false);
+    assert.equal(result.details?.amendedSteps, 0);
+    assert.equal(chain.amendments.length, 0);
+  });
+
+  it("delivers a propagate request to a target that is not a chain step, and says nothing was propagated", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    // A plain spawn (no chain label, no chain of this session holds its name).
+    const row = makeFakeRunning("solo-target");
+    testApi.runningSubagents.set(row.id, row);
+    parkInAskQuestion(row);
+    try {
+      const result = await messageTool.execute(
+        "call-1",
+        { name: "solo-target", message: "change of plan", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      assert.ok(!result.details?.error, JSON.stringify(result.details));
+      // The message stands — it is never retracted because propagation failed.
+      assert.match(result.content[0].text, /Reply delivered to subagent "solo-target"/);
+      assert.equal(readAskReply(row), "change of plan");
+      assert.match(
+        result.content[0].text,
+        /Nothing was propagated: this target is not a step of an active chain/,
+        "honest about there being no later chain steps",
+      );
+      assert.equal(result.details.propagated, false);
+      assert.equal(result.details.amendedSteps, 0);
+      assert.equal(result.details.status, "steered", "the steer ack keeps its shape");
+    } finally {
+      testApi.runningSubagents.delete(row.id);
+    }
+  });
+
+  it("propagates through a chain step's OWN name, not only the chain handle", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "running" }, { agent: "reviewer", name: "reviewer", status: "pending" }],
+      { name: "step-name-chain" },
+    );
+    chain.currentStep = 1;
+    testApi.getChainMapForSession(sessionId).set("step-name-chain", chain);
+    // The row carries no chain label (a one-step chain stamps none, and a resume
+    // replays whatever its loadout held), so the chain has to be found through
+    // its own step records — the same lookup subagent_stop uses.
+    const row = makeFakeRunning("worker");
+    chain.currentRunning = row;
+    testApi.runningSubagents.set(row.id, row);
+    parkInAskQuestion(row);
+    try {
+      const result = await messageTool.execute(
+        "call-1",
+        { name: "worker", message: "drop the cache entirely", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      assert.ok(!result.details?.error, JSON.stringify(result.details));
+      assert.match(result.content[0].text, /Reply delivered to subagent "worker"/);
+      assert.match(result.content[0].text, /queued as a scope change for the chain's remaining 1 step \(reviewer\)/);
+      assert.equal(result.details.propagated, true);
+      assert.equal(result.details.amendedSteps, 1);
+      assert.equal(result.details.chain, "step-name-chain");
+      assert.equal(chain.amendments.length, 1);
+      assert.equal(chain.amendments[0].atStepIndex, 1, "filed against the running step");
+      assert.equal(chain.amendments[0].atStepName, "worker");
+      assert.match(testApi.buildChainStepTask("review it", null, chain.amendments), /1\. drop the cache entirely/);
+    } finally {
+      testApi.runningSubagents.delete(row.id);
+    }
+  });
+
+  it("reports nothing-propagated when the steer to a chain step fails", async () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const messageTool = registeredTools.find((tool) => tool.name === "subagent_message");
+
+    // A step whose pane cannot be reached: the surface does not exist and the
+    // step is not parked, so the pane write fails.
+    const chain = chainRecord(
+      [{ agent: "worker", name: "worker", status: "running" }, { agent: "reviewer", name: "reviewer", status: "pending" }],
+      { name: "failed-steer-chain" },
+    );
+    chain.currentStep = 1;
+    testApi.getChainMapForSession(sessionId).set("failed-steer-chain", chain);
+    const row = makeFakeRunning("worker");
+    chain.currentRunning = row;
+    testApi.runningSubagents.set(row.id, row);
+    try {
+      const result = await messageTool.execute(
+        "call-1",
+        { name: "failed-steer-chain", message: "stop the migration", propagate: true },
+        undefined,
+        undefined,
+        mockCtx(),
+      );
+      assert.match(result.details?.error ?? "", /Failed to deliver message to subagent "worker" via tmux/);
+      assert.match(result.content[0].text, /Nothing was propagated: the message did not reach its target/);
+      assert.equal(result.details.propagated, false);
+      assert.equal(result.details.amendedSteps, 0);
+      assert.equal(chain.amendments.length, 0, "a change the chain only half-heard is not recorded");
+    } finally {
+      testApi.runningSubagents.delete(row.id);
     }
   });
 
