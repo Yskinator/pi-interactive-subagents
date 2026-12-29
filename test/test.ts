@@ -1527,6 +1527,250 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("collectInheritedToolExtensions propagates the extension backing an allowed tool", () => {
+    withTempDir((d) => {
+      const videoRead = join(d, "video-read.ts");
+      writeFileSync(videoRead, "// fake video read extension");
+      const tools = [
+        // Parent's `read` is provided by an installed extension (overrides the
+        // built-in): the ONE thing that must be propagated.
+        { name: "read", sourceInfo: { path: videoRead } },
+        { name: "write", sourceInfo: { path: "builtin:write" } },
+        { name: "grep", sourceInfo: { path: "builtin:grep" } },
+        // Other synthetic forms must be dropped as well.
+        { name: "ls", sourceInfo: { path: "<sdk:ls>" } },
+        { name: "find", sourceInfo: { path: "<inline:find>" } },
+      ];
+      const got = testApi.collectInheritedToolExtensions(tools, "read,write,grep,ls,find");
+      assert.deepEqual(got, [videoRead], "exactly one inherited extension path");
+      // Only allowed names propagate: a tool outside the allowlist is ignored
+      // even when it is extension-backed.
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(
+          [...tools, { name: "edit", sourceInfo: { path: videoRead } }],
+          "write,grep",
+        ),
+        [],
+        "no propagation for names not in the allowlist",
+      );
+    });
+  });
+
+  it("collectInheritedToolExtensions returns nothing when all allowed tools are built-ins", () => {
+    const tools = [
+      { name: "read", sourceInfo: { path: "builtin:read" } },
+      { name: "bash", sourceInfo: { path: "builtin:bash" } },
+      { name: "ls", sourceInfo: { path: "<sdk:ls>" } },
+    ];
+    assert.deepEqual(testApi.collectInheritedToolExtensions(tools, "read,bash,ls"), []);
+    // Missing ToolInfo for a name, and a null-ish source, are both skipped.
+    assert.deepEqual(testApi.collectInheritedToolExtensions([], "read"), []);
+    assert.deepEqual(testApi.collectInheritedToolExtensions([{ name: "read" }], "read"), []);
+    assert.deepEqual(testApi.collectInheritedToolExtensions([{ name: "read", sourceInfo: {} }], "read"), []);
+    // Unrestricted spawns never resolve anything.
+    assert.deepEqual(testApi.resolveInheritedToolExtensions(null), []);
+  });
+
+  it("collectInheritedToolExtensions skips non-existent, non-file, and unloadable paths", () => {
+    withTempDir((d) => {
+      const real = join(d, "real-ext.ts");
+      writeFileSync(real, "// exists");
+      const missing = join(d, "gone.ts");
+      const notAFile = d; // a directory is not a loadable entry
+      const oddSuffix = join(d, "ext.wasm");
+      writeFileSync(oddSuffix, "// not loadable by the extension loader");
+      const got = testApi.collectInheritedToolExtensions(
+        [
+          { name: "read", sourceInfo: { path: real } },
+          { name: "grep", sourceInfo: { path: missing } },
+          { name: "find", sourceInfo: { path: notAFile } },
+          { name: "ls", sourceInfo: { path: oddSuffix } },
+        ],
+        "read,grep,find,ls",
+      );
+      assert.deepEqual(got, [real]);
+      // One extension backing several allowed tools is emitted once.
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(
+          [
+            { name: "read", sourceInfo: { path: real } },
+            { name: "grep", sourceInfo: { path: real } },
+          ],
+          "read,grep",
+        ),
+        [real],
+      );
+    });
+  });
+
+  it("collectInheritedToolExtensions matches --tools patterns, skips control-plane names, and persists absolute paths", () => {
+    withTempDir((d) => {
+      const videoRead = join(d, "video-read.ts");
+      writeFileSync(videoRead, "// fake video read extension");
+      // (a) Pattern allowlists (`*`, `video_*`) match like the child's --tools
+      // does — exact names and globs.
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(
+          [{ name: "video_read", sourceInfo: { path: videoRead } }],
+          "read,video_*",
+        ),
+        [videoRead],
+        "video_* pattern matches video_read",
+      );
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(
+          [{ name: "video_read", sourceInfo: { path: videoRead } }],
+          "*",
+        ),
+        [videoRead],
+        "bare * matches any name",
+      );
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(
+          [{ name: "video_read", sourceInfo: { path: videoRead } }],
+          "video,read",
+        ),
+        [],
+        "a name without * is exact — no prefix matching",
+      );
+      // (b) Control-plane names never inherit: their backing files are always
+      // provided directly, and inheriting them would double-emit -e / allow
+      // same-name shadowing of the control plane.
+      const doneExt = join(d, "subagent-done.ts");
+      writeFileSync(doneExt, "// fake done extension");
+      const controlTools = [
+        { name: "ask_question", sourceInfo: { path: doneExt } },
+        { name: "subagent", sourceInfo: { path: doneExt } },
+        { name: "subagent_message", sourceInfo: { path: doneExt } },
+        { name: "subagent_stop", sourceInfo: { path: doneExt } },
+        { name: "subagents_list", sourceInfo: { path: doneExt } },
+        { name: "video_read", sourceInfo: { path: videoRead } },
+      ];
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(controlTools, controlTools.map((t) => t.name).join(",")),
+        [videoRead],
+        "ask_question and subagent* names are never inherited",
+      );
+      assert.deepEqual(
+        testApi.collectInheritedToolExtensions(controlTools, "*"),
+        [videoRead],
+        "control-plane exclusion holds even under a bare-* allowlist",
+      );
+      // (c) A relative registry path (parent loaded the extension with a
+      // relative -e) is persisted as an absolute path, and the relative and
+      // absolute spellings of the same file collapse to one entry.
+      writeFileSync(join(d, "rel-ext.ts"), "// fake");
+      const cwdBefore = process.cwd();
+      try {
+        process.chdir(d);
+        assert.deepEqual(
+          testApi.collectInheritedToolExtensions(
+            [{ name: "read", sourceInfo: { path: "rel-ext.ts" } }],
+            "read",
+          ),
+          [join(process.cwd(), "rel-ext.ts")],
+          "relative path resolved against the parent's cwd",
+        );
+        assert.deepEqual(
+          testApi.collectInheritedToolExtensions(
+            [
+              { name: "read", sourceInfo: { path: "rel-ext.ts" } },
+              { name: "grep", sourceInfo: { path: join(process.cwd(), "rel-ext.ts") } },
+            ],
+            "read,grep",
+          ),
+          [join(process.cwd(), "rel-ext.ts")],
+          "relative/absolute twins deduplicate to one -e",
+        );
+      } finally {
+        process.chdir(cwdBefore);
+      }
+    });
+  });
+
+  it("applySandboxToParts emits inherited extensions once and merged with the closed map", () => {
+    withTempDir((d) => {
+      const videoRead = join(d, "video-read.ts");
+      writeFileSync(videoRead, "// fake video read extension");
+      // The closed map already yields this path for safe_bash; the inherited
+      // list overlapping it must not double-emit.
+      const safeBash = testApi.getToolExtensionPath("safe_bash");
+      assert.ok(safeBash && existsSync(safeBash), "closed-map path exists in this checkout");
+      const missing = join(d, "gone.ts");
+      const base = {
+        agent: "worker",
+        toolAllowlist: "read,write,safe_bash",
+        model: null,
+        thinking: null,
+        systemPromptMode: null,
+        identity: null,
+        spawnable: null,
+        autoExit: false,
+        cwd: null,
+        agentDir: null,
+      };
+      const parts: string[] = [];
+      testApi.applySandboxToParts(
+        parts,
+        { ...base, inheritedToolExtensions: [videoRead, safeBash, missing] },
+        { artifactDir: d, name: "worker" },
+      );
+      const dashE = parts
+        .map((p, i) => (p === "-e" ? parts[i + 1] : null))
+        .filter((p): p is string => p !== null);
+      assert.equal(
+        dashE.filter((p) => p.includes(videoRead)).length,
+        1,
+        "exactly one extra -e for the inherited extension",
+      );
+      assert.equal(
+        dashE.filter((p) => p.includes(safeBash)).length,
+        1,
+        "overlapping closed-map path emitted once",
+      );
+      assert.ok(
+        !dashE.some((p) => p.includes(missing)),
+        "non-existent inherited path is skipped",
+      );
+      // The unrestricted case is untouched: no field at all → today's flags.
+      const plain: string[] = [];
+      testApi.applySandboxToParts(plain, { ...base }, { artifactDir: d, name: "worker" });
+      assert.ok(!plain.some((p) => p.includes(videoRead)), "no inherited -e without the field");
+    });
+  });
+
+  it("inherited extensions round-trip through the loadout so resume replays the same -e", () => {
+    withTempDir((d) => {
+      const videoRead = join(d, "video-read.ts");
+      writeFileSync(videoRead, "// fake video read extension");
+      const sessionFile = join(d, "sub-worker.jsonl");
+      const loadout = {
+        agent: "worker",
+        toolAllowlist: "read,write",
+        inheritedToolExtensions: [videoRead],
+        model: null,
+        thinking: null,
+        systemPromptMode: null,
+        identity: null,
+        spawnable: null,
+        autoExit: false,
+        cwd: null,
+        agentDir: null,
+      };
+      writeSubagentLoadout(sessionFile, loadout as any);
+      const restored = readSubagentLoadout(sessionFile);
+      assert.ok(restored, "snapshot readable");
+      assert.deepEqual(restored.inheritedToolExtensions, [videoRead], "field survived the round trip");
+      const parts: string[] = [];
+      testApi.applySandboxToParts(parts, restored, { artifactDir: d, name: "worker" });
+      const dashE = parts
+        .map((p, i) => (p === "-e" ? parts[i + 1] : null))
+        .filter((p): p is string => p !== null);
+      assert.equal(dashE.filter((p) => p.includes(videoRead)).length, 1, "resume replays the -e");
+      assert.ok(parts.includes("--no-extensions"), "restriction still replayed");
+    });
+  });
+
   it("resolveEffectiveModel resolves the parent session model only as the last fallback", () => {
     const parent = { provider: "anthropic", id: "claude-sonnet-4-5" };
     // Full precedence chain: explicit param > /agent_model override >

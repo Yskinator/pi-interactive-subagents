@@ -152,6 +152,21 @@ export interface SubagentLoadout {
    * step".
    */
   chain?: SubagentChainContext | null;
+  /**
+   * Absolute paths of the extension files that provide the PARENT's effective
+   * implementation of tools named in `toolAllowlist`, resolved ONCE at spawn
+   * from the parent's live tool registry (`pi.getAllTools()`). Only names whose
+   * parent implementation comes from an installed extension (not a pi built-in
+   * or other synthetic source) contribute a path; the list is deduplicated and
+   * every entry is a file that existed at spawn time. `applySandboxToParts()`
+   * emits these as `-e` so a tool-restricted child gets the same implementation
+   * the parent had (e.g. a video-capable `read` overriding the built-in).
+   * Persisted so resume replays the exact same flags WITHOUT re-resolving —
+   * the parent's tool set may have changed by resume time. Absent/null means
+   * nothing was inherited (plain built-ins, unrestricted spawn, or a failed
+   * introspection).
+   */
+  inheritedToolExtensions?: string[] | null;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */

@@ -13,7 +13,9 @@ import {
   copyFileSync,
   unlinkSync,
   renameSync,
+  statSync,
 } from "node:fs";
+import { extname as extnameOf } from "node:path";
 import { homedir } from "node:os";
 import {
   isMuxAvailable,
@@ -299,6 +301,124 @@ function getToolExtensionPath(tool: string): string | undefined {
   const builtin = map[tool];
   if (builtin && existsSync(builtin)) return builtin;
   return EXTRA_TOOL_EXTENSIONS.get(tool);
+}
+
+/**
+ * Structural twin of pi's `ToolInfo` — just enough to read a tool's providing
+ * source path. pi's real shape: `sourceInfo.path` is `builtin:<name>` for
+ * built-ins, `<sdk:…>`/`<inline:…>` for other synthetic sources, and the
+ * EXTENSION'S OWN FILE PATH for extension-provided tools (the tool
+ * registry is keyed by name and extension tools overwrite built-ins, so this
+ * reflects the EFFECTIVE implementation the parent session actually uses).
+ */
+type ParentToolInfo = { name: string; sourceInfo?: { path?: string } | undefined };
+
+/** File extensions pi's extension loader can actually execute (jiti pipeline). */
+const LOADABLE_EXT_SUFFIXES = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".mts", ".cts"]);
+
+/**
+ * Names registered by the subagent control plane itself: `ask_question`
+ * (subagent-done.ts) and the four spawning tools (this extension). Their
+ * backing files already reach every child through closed channels — `-e
+ * subagent-done.ts` is pushed unconditionally on both the launch and resume
+ * command lines, and this extension via the closed map in
+ * `getToolExtensionPath` — so inheriting these names from the parent's
+ * registry would at best double-emit the same `-e` and at worst let a
+ * parent-installed extension registering the same names shadow the control
+ * plane in the child (inherited `-e` is emitted last and `--tools` filters by
+ * name, so it cannot prevent same-name shadowing). Never inherit them.
+ */
+function isNonInheritableTool(name: string): boolean {
+  return (
+    (SPAWNING_TOOLS as readonly string[]).includes(name) ||
+    (SUBAGENT_CONTROL_TOOLS as readonly string[]).includes(name)
+  );
+}
+
+/**
+ * Structural twin of pi's `createToolNameMatcher` (core/mcp-servers.js): a
+ * `--tools` entry is an exact tool name or a `*` glob pattern. Inheritance
+ * must match the same way the child's `--tools` actually activates tools —
+ * under a `video_*` or `*` allowlist an inherited extension's matching tools
+ * DO get activated, so exact-name-only matching here would silently
+ * under-inherit.
+ */
+function toolAllowlistMatches(entries: string[], name: string): boolean {
+  const exact = new Set(entries.filter((e) => !e.includes("*")));
+  if (exact.has(name)) return true;
+  return entries
+    .filter((e) => e.includes("*"))
+    .some((pattern) => {
+      const source = pattern
+        .split("*")
+        .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+        .join(".*");
+      return new RegExp(`^${source}$`).test(name);
+    });
+}
+
+/**
+ * Pick the extension files backing the parent's implementation of every name
+ * matched by `toolAllowlist` (exact names and `*` patterns, like pi's
+ * `--tools`). Pure function over an injected tool list (the spawn path
+ * passes `latestPi.getAllTools()`; tests pass fakes). Drops: control-plane
+ * names (`SUBAGENT_CONTROL_TOOLS`/`SPAWNING_TOOLS`, see
+ * `isNonInheritableTool`), names with no ToolInfo, `builtin:`-prefixed and
+ * other `<…>` synthetic paths, paths that are not existing regular files with
+ * a loadable suffix (directory-form extension paths, which the registry can
+ * carry via an explicit `-e <dir>`, are dropped here — a known limitation),
+ * and duplicates. Surviving paths are `resolve()`d against THIS process's cwd
+ * so a relative `-e ./ext.ts` in the parent persists as the absolute path the
+ * child (which runs in a different cwd) can load.
+ */
+function collectInheritedToolExtensions(tools: ParentToolInfo[], toolAllowlist: string): string[] {
+  const allowed = toolAllowlist.split(",").map((s) => s.trim()).filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (!toolAllowlistMatches(allowed, tool.name)) continue;
+    if (isNonInheritableTool(tool.name)) continue;
+    const raw = tool.sourceInfo?.path;
+    if (!raw) continue;
+    // Synthetic sources (builtin:read, <sdk:…>, <inline:…>) name no file and
+    // have nothing to propagate — the child's own built-in is the same tool.
+    // Mirrors pi's `isSyntheticPath` (source-info.js): any `<`-prefixed path.
+    if (raw.startsWith("builtin:") || raw.startsWith("<")) continue;
+    // Persist ABSOLUTE paths: the parent may have loaded the extension via a
+    // relative `-e` path resolved against the parent's cwd, but pi passes the
+    // child's `-e` verbatim and resolves it against the CHILD's cwd.
+    const p = resolve(raw);
+    if (!LOADABLE_EXT_SUFFIXES.has(extnameOf(p))) continue;
+    // Same guard the closed map uses: only propagate files that exist now.
+    if (!existsSync(p)) continue;
+    try {
+      if (!statSync(p).isFile()) continue;
+    } catch {
+      continue;
+    }
+    if (seen.has(p)) continue; // one extension may back several allowed tools
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Spawn-time wrapper: resolve the parent's tool-registry-backed extensions for
+ * a restricted child. Deliberately called ONLY from the launch path (never at
+ * module load — `getAllTools()` throws until the extension runner has bound
+ * core actions). Any introspection failure is treated as "nothing to
+ * propagate": a broken parent lookup must never break a spawn.
+ */
+function resolveInheritedToolExtensions(toolAllowlist: string | null): string[] {
+  if (!toolAllowlist) return [];
+  try {
+    const tools = latestPi?.getAllTools();
+    if (!tools || !Array.isArray(tools)) return [];
+    return collectInheritedToolExtensions(tools, toolAllowlist);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -2619,6 +2739,19 @@ function applySandboxToParts(
       const extPath = getToolExtensionPath(tool);
       if (extPath && existsSync(extPath)) extPaths.add(extPath);
     }
+    // Inherited from the parent's live tool registry at spawn time (persisted
+    // in the loadout — NOT re-resolved here, the parent's set may have drifted
+    // by resume). An allowed tool whose parent implementation comes from an
+    // installed extension (e.g. a video-capable `read` overriding the built-in
+    // would otherwise be lost by --no-extensions) must be loaded into the
+    // child too. This never widens the child's tool set: loading an extension
+    // can register additional tools, but --tools filters built-in AND
+    // extension tools by the same name (docs/cli.md), so anything outside the
+    // allowlist stays inert. The Set keeps each path emitted once even when an
+    // inherited path coincides with one the closed map already yields.
+    for (const extPath of loadout.inheritedToolExtensions ?? []) {
+      if (extPath && existsSync(extPath)) extPaths.add(extPath);
+    }
     for (const extPath of extPaths) {
       parts.push("-e", shellEscape(extPath));
     }
@@ -3812,6 +3945,8 @@ export const __test__ = {
   resolveEffectiveModel,
   buildSubagentToolAllowlist,
   applySandboxToParts,
+  collectInheritedToolExtensions,
+  resolveInheritedToolExtensions,
   buildPiPromptArgs,
   formatWidgetRightLabel,
   observeRunningSubagent,
@@ -4161,6 +4296,14 @@ async function launchSubagent(
   // restriction keep their full default toolset and all global extensions.
   const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
 
+  // Tool-restricted children run with --no-extensions, so an allowed tool the
+  // PARENT gets from an installed extension (e.g. pi-video-read's `read`) would
+  // silently fall back to pi's built-in in the child. Snapshot the extension
+  // files backing the parent's effective implementation of every allowed name
+  // NOW (the only place the live `pi` handle is guaranteed bound); the loadout
+  // persists them so resume replays the same -e flags without re-resolving.
+  const inheritedToolExtensions = resolveInheritedToolExtensions(toolAllowlist);
+
   // Snapshot the session's model overrides (inherited + per-session) so a
   // later resume can re-emit the same PI_SUBAGENT_MODEL_OVERRIDES for this
   // subagent's own nested spawns.
@@ -4172,6 +4315,7 @@ async function launchSubagent(
   const loadout: SubagentLoadout = {
     agent: params.agent ?? null,
     toolAllowlist,
+    inheritedToolExtensions: toolAllowlist && inheritedToolExtensions.length > 0 ? inheritedToolExtensions : null,
     model: effectiveModel ?? null,
     thinking: effectiveThinking ?? null,
     systemPromptMode: systemPromptMode ?? null,
