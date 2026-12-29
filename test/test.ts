@@ -1503,6 +1503,44 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("applySandboxToParts never fuses a thinking level onto an already-suffixed model", () => {
+    withTempDir((d) => {
+      const parts: string[] = [];
+      testApi.applySandboxToParts(
+        parts,
+        {
+          agent: "worker",
+          toolAllowlist: null,
+          // A model that already carries a :level suffix (e.g. passed as a
+          // tool param). pi splits the suffix at the LAST colon, so naive
+          // concat would yield "vllm/qwen:high:medium" and mis-split.
+          model: "vllm/qwen:high",
+          thinking: "medium",
+          systemPromptMode: null,
+          identity: null,
+          spawnable: null,
+          autoExit: false,
+          cwd: null,
+          agentDir: null,
+        },
+        { artifactDir: d, name: "worker" },
+      );
+      const modelIdx = parts.indexOf("--model");
+      assert.ok(modelIdx >= 0, "expected --model");
+      // The model keeps its own suffix, verbatim...
+      assert.ok(parts[modelIdx + 1].includes("vllm/qwen:high"), "expected the suffixed model");
+      // ...and the override rides on a standalone --thinking (which pi
+      // documents as overriding the --model suffix).
+      const thinkIdx = parts.indexOf("--thinking");
+      assert.ok(thinkIdx >= 0, "expected standalone --thinking");
+      assert.ok(parts[thinkIdx + 1].includes("medium"), "expected the level as the --thinking value");
+      // No double suffix / double colon may ever reach argv.
+      const joined = parts.join(" ");
+      assert.ok(!joined.includes("::"), "no :: may reach argv");
+      assert.ok(!joined.includes(":high:medium"), "no stacked :level:level may reach argv");
+    });
+  });
+
   it("applySandboxToParts emits neither --model nor --thinking when both are absent", () => {
     withTempDir((d) => {
       const parts: string[] = [];
@@ -1788,6 +1826,16 @@ describe("subagent discovery", () => {
     // No parent model available (headless / no ctx.model): stay undefined so
     // no --model flag is emitted and pi's own default applies.
     assert.equal(testApi.resolveEffectiveModel(undefined, undefined, undefined, undefined), undefined);
+  });
+
+  it("resolveEffectiveThinking resolves session > inherited > frontmatter > undefined", () => {
+    // Full precedence chain: session override > inherited snapshot > agent
+    // frontmatter > undefined. There is deliberately NO parent-thinking
+    // fallback — thinking is never inherited from the spawner's own level.
+    assert.equal(testApi.resolveEffectiveThinking("medium", "low", "high"), "medium");
+    assert.equal(testApi.resolveEffectiveThinking(undefined, "low", "high"), "low");
+    assert.equal(testApi.resolveEffectiveThinking(undefined, undefined, "high"), "high");
+    assert.equal(testApi.resolveEffectiveThinking(undefined, undefined, undefined), undefined);
   });
 
   it("buildPiPromptArgs inserts separator for artifact-backed launches with skills", () => {
@@ -2361,6 +2409,589 @@ describe("agent_model command (model overrides)", () => {
           testApi.getAgentModelOverride("am-sess-7", agentName),
           "vllm/model-19",
         );
+      });
+    });
+  });
+});
+describe("agent_thinking command (thinking overrides)", () => {
+  const testApi = (subagentsModule as any).__test__;
+  // pi's own valid level set, mirrored from the installed pi's argument
+  // parser (dist/cli/args.js VALID_THINKING_LEVELS). Hardcoded on purpose:
+  // this is the guard that fails loudly if the set drifts under us.
+  const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+  afterEach(() => {
+    testApi.resetAgentThinkingOverrides();
+    testApi.setInheritedThinkingOverrides(undefined);
+  });
+
+  describe("parseThinkingOverridesEnv", () => {
+    it("parses a valid JSON object into a map", () => {
+      const m = testApi.parseThinkingOverridesEnv('{"worker": "high", "scout": "off"}');
+      assert.deepEqual(m, new Map([["worker", "high"], ["scout", "off"]]));
+    });
+
+    it("returns undefined for unset or empty values", () => {
+      assert.equal(testApi.parseThinkingOverridesEnv(undefined), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv(""), undefined);
+    });
+
+    it("ignores malformed JSON", () => {
+      assert.equal(testApi.parseThinkingOverridesEnv("{not json"), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv("{}\n{"), undefined);
+    });
+
+    it("ignores non-object JSON", () => {
+      assert.equal(testApi.parseThinkingOverridesEnv("[]"), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv('"str"'), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv("42"), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv("null"), undefined);
+    });
+
+    it("filters non-string/empty values and drops objects with nothing left", () => {
+      assert.equal(
+        testApi.parseThinkingOverridesEnv(JSON.stringify({ a: 1, b: "", c: null })),
+        undefined,
+      );
+      assert.deepEqual(
+        testApi.parseThinkingOverridesEnv(JSON.stringify({ a: 1, b: "high" })),
+        new Map([["b", "high"]]),
+      );
+    });
+
+    it("drops values that are not pi-valid thinking levels", () => {
+      // Defense in depth: an inherited map is untrusted environment input.
+      // A garbage level must never reach argv fused as `model:GARBAGE`, so
+      // bad entries are dropped (the agent falls back to its frontmatter).
+      assert.deepEqual(
+        testApi.parseThinkingOverridesEnv(JSON.stringify({ worker: "turbo", scout: "off" })),
+        new Map([["scout", "off"]]),
+      );
+      // Case-sensitive, and stacked/double-suffix values are not levels.
+      assert.equal(testApi.parseThinkingOverridesEnv(JSON.stringify({ worker: "High" })), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv(JSON.stringify({ worker: "high:medium" })), undefined);
+      assert.equal(testApi.parseThinkingOverridesEnv(JSON.stringify({ worker: "turbo" })), undefined);
+    });
+  });
+
+  describe("resolution precedence (per-session > inherited > agent default)", () => {
+    it("returns undefined with no overrides anywhere", () => {
+      assert.equal(testApi.getAgentThinkingOverride("sess-a", "worker"), undefined);
+      assert.equal(testApi.getAgentThinkingOverride(undefined, "worker"), undefined);
+      assert.equal(testApi.getAgentThinkingOverride("sess-a", undefined), undefined);
+      assert.equal(testApi.getAgentThinkingOverride(undefined, undefined), undefined);
+    });
+
+    it("falls back to the inherited snapshot when the session has no entry", () => {
+      testApi.setInheritedThinkingOverrides(new Map([["worker", "xhigh"]]));
+      assert.equal(testApi.getAgentThinkingOverride("sess-b", "worker"), "xhigh");
+      assert.equal(testApi.getAgentThinkingOverride(undefined, "worker"), "xhigh");
+      assert.equal(testApi.getAgentThinkingOverride("sess-b", "scout"), undefined);
+    });
+
+    it("per-session entry wins over the inherited snapshot", () => {
+      testApi.setInheritedThinkingOverrides(new Map([["worker", "xhigh"]]));
+      testApi.setAgentThinkingOverride("sess-c", "worker", "low");
+      assert.equal(testApi.getAgentThinkingOverride("sess-c", "worker"), "low");
+      assert.equal(testApi.getAgentThinkingOverride("sess-d", "worker"), "xhigh");
+    });
+
+    it("per-session entries are isolated by session id", () => {
+      testApi.setAgentThinkingOverride("sess-e", "worker", "low");
+      testApi.setAgentThinkingOverride("sess-f", "worker", "high");
+      assert.equal(testApi.getAgentThinkingOverride("sess-e", "worker"), "low");
+      assert.equal(testApi.getAgentThinkingOverride("sess-f", "worker"), "high");
+      assert.equal(testApi.getAgentThinkingOverride("sess-g", "worker"), undefined);
+    });
+
+    it("resolveSpawnThinking wires the live layers in precedence order (launch-site seam)", () => {
+      // The spawn site reads the two live layers inside this seam. Swapping
+      // the session/inherited arguments at that site would invert precedence
+      // for every child while leaving the isolated resolver test green — this
+      // test guards the wiring at the site that actually builds a spawn.
+      testApi.setInheritedThinkingOverrides(new Map([["worker", "xhigh"]]));
+      testApi.setAgentThinkingOverride("sess-spawn", "worker", "low");
+      assert.equal(testApi.resolveSpawnThinking("sess-spawn", "worker", "high"), "low");
+      // No per-session entry: inherited snapshot beats agent frontmatter.
+      assert.equal(testApi.resolveSpawnThinking("sess-other", "worker", "high"), "xhigh");
+      // No override anywhere: agent frontmatter (no parent-thinking fallback).
+      testApi.setInheritedThinkingOverrides(undefined);
+      assert.equal(testApi.resolveSpawnThinking("sess-other", "worker", "high"), "high");
+      assert.equal(testApi.resolveSpawnThinking("sess-other", "worker", undefined), undefined);
+      // No agent name: the override layers contribute nothing — only the
+      // frontmatter can resolve (at the spawn site a missing agent also
+      // means missing frontmatter, so the result is undefined there).
+      testApi.setAgentThinkingOverride("sess-spawn", "worker", "low");
+      assert.equal(testApi.resolveSpawnThinking("sess-spawn", undefined, "high"), "high");
+      assert.equal(testApi.resolveSpawnThinking("sess-spawn", undefined, undefined), undefined);
+    });
+  });
+
+  describe("setAgentThinkingOverride", () => {
+    it("stores the level for the session only", () => {
+      testApi.setAgentThinkingOverride("sess-h", "worker", "high");
+      assert.equal(testApi.getAgentThinkingOverride("sess-h", "worker"), "high");
+      assert.equal(testApi.getAgentThinkingOverride("sess-h2", "worker"), undefined);
+    });
+
+    it("'default' deletes the entry, falling back to inherited then agent default", () => {
+      const s = "sess-i";
+      testApi.setInheritedThinkingOverrides(new Map([["worker", "xhigh"]]));
+      testApi.setAgentThinkingOverride(s, "worker", "low");
+      testApi.setAgentThinkingOverride(s, "worker", "default");
+      assert.equal(testApi.getAgentThinkingOverride(s, "worker"), "xhigh");
+      testApi.setInheritedThinkingOverrides(undefined);
+      assert.equal(testApi.getAgentThinkingOverride(s, "worker"), undefined);
+    });
+
+    it("'reset' behaves like 'default'", () => {
+      const s = "sess-r";
+      testApi.setAgentThinkingOverride(s, "worker", "low");
+      testApi.setAgentThinkingOverride(s, "worker", "reset");
+      assert.equal(testApi.getAgentThinkingOverride(s, "worker"), undefined);
+    });
+
+    it("'default' with no existing entry is a no-op", () => {
+      testApi.setAgentThinkingOverride("sess-j", "worker", "default");
+      assert.equal(testApi.getAgentThinkingOverride("sess-j", "worker"), undefined);
+      assert.deepEqual(testApi.getMergedThinkingOverrides("sess-j"), {});
+    });
+  });
+
+  describe("getMergedThinkingOverrides (spawn/resume env emission)", () => {
+    it("returns {} when there are no overrides", () => {
+      assert.deepEqual(testApi.getMergedThinkingOverrides("sess-k"), {});
+    });
+
+    it("includes only the inherited snapshot when the session has no entries", () => {
+      testApi.setInheritedThinkingOverrides(new Map([["worker", "low"]]));
+      assert.deepEqual(testApi.getMergedThinkingOverrides("sess-l"), { worker: "low" });
+    });
+
+    it("merges inherited + per-session with per-session winning", () => {
+      testApi.setInheritedThinkingOverrides(
+        new Map([
+          ["worker", "low"],
+          ["scout", "off"],
+        ]),
+      );
+      const s = "sess-m";
+      testApi.setAgentThinkingOverride(s, "worker", "max");
+      assert.deepEqual(testApi.getMergedThinkingOverrides(s), {
+        worker: "max",
+        scout: "off",
+      });
+      // The JSON round-trip used for env emission is stable.
+      const emitted = JSON.stringify(testApi.getMergedThinkingOverrides(s));
+      const parsed = testApi.parseThinkingOverridesEnv(emitted);
+      assert.ok(parsed);
+      assert.deepEqual(Object.fromEntries(parsed), testApi.getMergedThinkingOverrides(s));
+    });
+  });
+
+  it("loadout round-trips thinkingOverrides (spawn-time snapshot for resume)", () => {
+    withTempDir((d) => {
+      const sessionFile = join(d, "sub-worker.jsonl");
+      const loadout = {
+        agent: "worker",
+        toolAllowlist: null,
+        model: "vllm/qwen",
+        thinking: "medium",
+        systemPromptMode: null,
+        identity: null,
+        spawnable: null,
+        autoExit: false,
+        cwd: null,
+        agentDir: null,
+        thinkingOverrides: { worker: "medium", scout: "off" },
+      };
+      writeSubagentLoadout(sessionFile, loadout as any);
+      const restored = readSubagentLoadout(sessionFile);
+      assert.ok(restored, "snapshot readable");
+      assert.deepEqual(
+        restored.thinkingOverrides,
+        { worker: "medium", scout: "off" },
+        "thinkingOverrides survived the round trip",
+      );
+      // The resolved level itself rides on the snapshot too — resume replays
+      // the spawn-time value without re-reading the (possibly changed) live
+      // override state.
+      assert.equal(restored.thinking, "medium");
+    });
+  });
+
+  describe("buildResumeOverrideEnvParts (resume replays the snapshot, not the live map)", () => {
+    it("emits nothing when the snapshot has no overrides", () => {
+      // Old loadouts (pre-dating thinkingOverrides) simply omit the part.
+      assert.deepEqual(testApi.buildResumeOverrideEnvParts({}), []);
+      assert.deepEqual(testApi.buildResumeOverrideEnvParts({ thinkingOverrides: {} }), []);
+      assert.deepEqual(testApi.buildResumeOverrideEnvParts({ modelOverrides: {} }), []);
+    });
+
+    it("emits the SNAPSHOT values even when the live maps differ", () => {
+      // The headline spawn-time-snapshot contract: a /agent_thinking change
+      // made after spawn must not reach the child's resume env. The live map
+      // holds different values (and an agent absent from the snapshot); the
+      // emitted part must still equal the loadout's snapshot exactly.
+      testApi.setAgentThinkingOverride("sess-resume", "worker", "max");
+      testApi.setAgentThinkingOverride("sess-resume", "scout", "off");
+      const parts = testApi.buildResumeOverrideEnvParts({
+        thinkingOverrides: { worker: "medium" },
+      });
+      assert.deepEqual(parts, [
+        `PI_SUBAGENT_THINKING_OVERRIDES=${shellEscape(JSON.stringify({ worker: "medium" }))}`,
+      ]);
+    });
+
+    it("omits the thinking part when the snapshot lacks it, even with a non-empty live map", () => {
+      testApi.setAgentThinkingOverride("sess-resume2", "worker", "max");
+      assert.deepEqual(testApi.buildResumeOverrideEnvParts({ modelOverrides: { scout: "fast" } }), [
+        `PI_SUBAGENT_MODEL_OVERRIDES=${shellEscape(JSON.stringify({ scout: "fast" }))}`,
+      ]);
+    });
+
+    it("emits both parts, model first, when both snapshots are set", () => {
+      const parts = testApi.buildResumeOverrideEnvParts({
+        modelOverrides: { scout: "fast" },
+        thinkingOverrides: { worker: "medium" },
+      });
+      assert.equal(parts.length, 2);
+      assert.ok(parts[0].startsWith("PI_SUBAGENT_MODEL_OVERRIDES="));
+      assert.ok(parts[1].startsWith("PI_SUBAGENT_THINKING_OVERRIDES="));
+    });
+  });
+
+  describe("command registration and handler", () => {
+    const fakeTheme: any = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+
+    function makeCtx(overrides: { hasUI?: boolean; sessionId?: string }) {
+      const notifications: Array<[string, string?]> = [];
+      const comps: any[] = [];
+      return {
+        ctx: {
+          hasUI: overrides.hasUI ?? false,
+          ui: {
+            notify: (msg: string, type?: string) => notifications.push([msg, type]),
+            custom: (factory: any) =>
+              new Promise((resolve) => {
+                const comp = factory(null, fakeTheme, null, (v: string | undefined) => resolve(v));
+                comps.push(comp);
+              }),
+          },
+          modelRegistry: { getAvailable: () => [] },
+          sessionManager: { getSessionId: () => overrides.sessionId ?? "at-sess" },
+        },
+        notifications,
+        comps,
+      };
+    }
+
+    /**
+     * Register the extension in an isolated agent env and hand the test the
+     * command plus a visible agent name whose file pins `thinking: high` —
+     * deterministic in every environment (same trick as the agent_model
+     * suite's withAgentModelCommand).
+     */
+    async function withAgentThinkingCommand(
+      fn: (cmd: any, agentName: string) => Promise<void> | void,
+    ) {
+      await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+        const { api, registeredCommands } = createMockExtensionApi();
+        (subagentsModule as any).default(api);
+        const cmd = registeredCommands.find((c: any) => c.name === "agent_thinking");
+        assert.ok(cmd, "expected agent_thinking to be registered");
+        const visible = (cmd.getArgumentCompletions("") ?? []).map((i: any) => i.value);
+        if (visible.length === 0) return; // no discoverable agents in this env
+        const agentName = visible[0];
+        writeAgentFile(
+          projectAgentsDir,
+          agentName,
+          `name: ${agentName}\nthinking: high`,
+        );
+        await fn(cmd, agentName);
+      });
+    }
+
+    it("registers agent_thinking next to subagent with completions", () => {
+      const { api, registeredCommands } = createMockExtensionApi();
+      (subagentsModule as any).default(api);
+      const names = registeredCommands.map((c: any) => c.name);
+      assert.ok(names.includes("subagent"), "subagent command should be registered");
+      const cmd = registeredCommands.find((c: any) => c.name === "agent_thinking");
+      assert.ok(cmd, "agent_thinking command should be registered");
+      assert.match(cmd.description, /thinking/);
+      assert.equal(typeof cmd.getArgumentCompletions, "function");
+      assert.equal(typeof cmd.handler, "function");
+    });
+
+    it("completes agent names first, then the fixed valid-level list", async () => {
+      await withAgentThinkingCommand((cmd, agentName) => {
+        const items = cmd.getArgumentCompletions(agentName.slice(0, 3));
+        assert.ok(
+          items?.some((i: any) => i.value === agentName),
+          "agent name should be offered for its prefix",
+        );
+        // Second argument: the fixed level set — no model registry involved.
+        const mItems = cmd.getArgumentCompletions(`${agentName} m`);
+        assert.deepEqual(
+          mItems.map((i: any) => i.value),
+          LEVELS.filter((l) => l.startsWith("m")),
+        );
+        const xItems = cmd.getArgumentCompletions(`${agentName} x`);
+        assert.deepEqual(xItems.map((i: any) => i.value), ["xhigh"]);
+        assert.equal(cmd.getArgumentCompletions(`${agentName} zzz`), null);
+        // No match -> null (fall back to other providers)
+        assert.equal(cmd.getArgumentCompletions("zzz-no-such"), null);
+      });
+    });
+
+    it("applies the full form /agent_thinking <agent> <level> in non-TUI mode", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const { ctx, notifications } = makeCtx({ hasUI: false, sessionId: "at-sess-1" });
+
+        await cmd.handler(`${agentName} medium`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-1", agentName), "medium");
+
+        // Unknown level -> error notification, override unchanged.
+        await cmd.handler(`${agentName} turbo`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-1", agentName), "medium");
+        const err = notifications[notifications.length - 1];
+        assert.deepEqual(
+          err,
+          [`Unknown thinking level "turbo". Valid levels: ${LEVELS.join(", ")}.`, "error"],
+        );
+
+        // "max" is a valid level (installed pi accepts it).
+        await cmd.handler(`${agentName} max`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-1", agentName), "max");
+
+        // "default" clears the override (agent default is then used).
+        await cmd.handler(`${agentName} default`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-1", agentName), undefined);
+        assert.match(
+          notifications[notifications.length - 1][0],
+          /default thinking \(high\)/,
+        );
+
+        // "reset" clears too.
+        await cmd.handler(`${agentName} low`, ctx);
+        await cmd.handler(`${agentName} reset`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-1", agentName), undefined);
+      });
+    });
+
+    it("clearing with an inherited snapshot reports the inherited fallback", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const s = "at-sess-inh";
+        testApi.setInheritedThinkingOverrides(new Map([[agentName, "xhigh"]]));
+        const { ctx, notifications } = makeCtx({ hasUI: false, sessionId: s });
+
+        await cmd.handler(`${agentName} low`, ctx);
+        assert.equal(testApi.getAgentThinkingOverride(s, agentName), "low");
+        await cmd.handler(`${agentName} default`, ctx);
+        assert.equal(
+          notifications[notifications.length - 1][0],
+          `${agentName} will use thinking level xhigh (inherited from spawner).`,
+        );
+      });
+    });
+
+    it("rejects unknown agents and requires TUI mode for the pickers", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const { ctx, notifications } = makeCtx({ hasUI: false, sessionId: "at-sess-2" });
+
+        await cmd.handler("zzz-no-such-agent", ctx);
+        const err = notifications[notifications.length - 1];
+        assert.equal(err[1], "error");
+        assert.match(err[0], /Unknown agent "zzz-no-such-agent"/);
+        assert.match(err[0], new RegExp(agentName));
+
+        // Agent given but no level -> TUI usage warning.
+        await cmd.handler(agentName, ctx);
+        const warn1 = notifications[notifications.length - 1];
+        assert.equal(warn1[1], "warning");
+        assert.match(warn1[0], /requires TUI mode/);
+
+        // No args at all -> TUI usage warning.
+        await cmd.handler("", ctx);
+        const warn2 = notifications[notifications.length - 1];
+        assert.equal(warn2[1], "warning");
+        assert.match(warn2[0], /requires TUI mode/);
+      });
+    });
+
+    it("runs the two-stage picker flow in TUI mode (agent picker -> level picker)", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const { ctx, comps, notifications } = makeCtx({ hasUI: true, sessionId: "at-sess-3" });
+
+        const p = cmd.handler("", ctx);
+        await tick();
+        const stage1 = comps[0];
+        assert.ok(stage1, "stage-1 agent picker should be open");
+        const agentIndex = stage1.items.findIndex((it: any) => it.label === agentName);
+        assert.ok(agentIndex >= 0, "agent should appear in the picker");
+        for (let i = 0; i < agentIndex; i++) stage1.handleInput("\x1b[B"); // down
+        stage1.handleInput("\r"); // enter
+
+        await tick();
+        const stage2 = comps[1];
+        assert.ok(stage2, "stage-2 level picker should be open");
+        // Items: [default, ...valid levels in pi's own order].
+        assert.deepEqual(
+          stage2.items.map((it: any) => it.value),
+          ["default", ...LEVELS],
+        );
+        // The agent file pins `thinking: high`, so with no override the
+        // picker preselects "high" (index 5, thanks to the +1 offset for the
+        // leading "default" row). One up step lands on "medium" (index 4).
+        stage2.handleInput("\x1b[A"); // up -> medium
+        stage2.handleInput("\r"); // enter
+
+        await p;
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-3", agentName), "medium");
+        assert.match(
+          notifications[notifications.length - 1][0],
+          /thinking level medium/,
+        );
+      });
+    });
+
+    it("preselects the current effective level and honours esc cancel", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        // Existing session override -> preselected in the level picker.
+        testApi.setAgentThinkingOverride("at-sess-4", agentName, "high");
+        const { ctx, comps, notifications } = makeCtx({ hasUI: true, sessionId: "at-sess-4" });
+
+        const p = cmd.handler(agentName, ctx); // agent given -> straight to stage 2
+        await tick();
+        const stage2 = comps[0];
+        assert.ok(stage2, "level picker should be open directly");
+        const lines = stage2.render(100);
+        const selectedLine = lines.find((l: string) => l.startsWith("> "));
+        assert.ok(selectedLine, "a row should be preselected");
+        assert.match(selectedLine, /> high/);
+
+        stage2.handleInput("\x1b"); // esc cancels
+        await p;
+        // Override untouched, no notifications.
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-4", agentName), "high");
+        assert.equal(notifications.length, 0);
+      });
+    });
+
+    it("preselects the agent-file default when there is no override", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        // Agent file pins `thinking: high`; with no override the picker must
+        // preselect high, not the leading "default" row (index-offset trick).
+        const { ctx, comps } = makeCtx({ hasUI: true, sessionId: "at-sess-pf" });
+        const p = cmd.handler(agentName, ctx);
+        await tick();
+        const stage2 = comps[0];
+        assert.ok(stage2);
+        const selectedLine = stage2
+          .render(100)
+          .find((l: string) => l.startsWith("> "));
+        assert.match(selectedLine, /> high/);
+        stage2.handleInput("\x1b");
+        await p;
+      });
+    });
+
+    it("picking 'default' in the level picker clears the override", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        testApi.setAgentThinkingOverride("at-sess-5", agentName, "max");
+        const { ctx, comps, notifications } = makeCtx({ hasUI: true, sessionId: "at-sess-5" });
+
+        // Items: [default, off, minimal, low, medium, high, xhigh, max]; the
+        // override preselects max (the last item). Down wraps to "default"
+        // (index 0); enter confirms.
+        const p = cmd.handler(agentName, ctx);
+        await tick();
+        const stage2 = comps[0];
+        assert.ok(stage2);
+        stage2.handleInput("\x1b[B"); // down (wraps to "default")
+        stage2.handleInput("\r"); // enter
+
+        await p;
+        assert.equal(testApi.getAgentThinkingOverride("at-sess-5", agentName), undefined);
+        assert.match(
+          notifications[notifications.length - 1][0],
+          /default thinking \(high\)/,
+        );
+      });
+    });
+
+    it("labels stage-1 agent hints by override source (session vs inherited)", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const s = "at-sess-6";
+        const { ctx, comps } = makeCtx({ hasUI: true, sessionId: s });
+
+        // No override anywhere: agent file default hint.
+        let p = cmd.handler("", ctx);
+        await tick();
+        let stage1 = comps[0];
+        assert.ok(stage1);
+        let item = stage1.items.find((it: any) => it.label === agentName);
+        assert.ok(item);
+        assert.equal(item.hint, "thinking: high (default)");
+        stage1.handleInput("\x1b"); // esc cancels
+        await p;
+
+        // Inherited spawner snapshot only: labelled as inherited.
+        testApi.setInheritedThinkingOverrides(new Map([[agentName, "low"]]));
+        p = cmd.handler("", ctx);
+        await tick();
+        stage1 = comps[1];
+        assert.ok(stage1);
+        item = stage1.items.find((it: any) => it.label === agentName);
+        assert.ok(item);
+        assert.equal(item.hint, "thinking: low (inherited from spawner)");
+        stage1.handleInput("\x1b");
+        await p;
+
+        // Per-session entry: labelled as a session override.
+        testApi.setAgentThinkingOverride(s, agentName, "medium");
+        p = cmd.handler("", ctx);
+        await tick();
+        stage1 = comps[2];
+        assert.ok(stage1);
+        item = stage1.items.find((it: any) => it.label === agentName);
+        assert.ok(item);
+        assert.equal(item.hint, "thinking: medium (session override)");
+        stage1.handleInput("\x1b");
+        await p;
+      });
+    });
+
+    it("promises the post-clear level in the stage-2 default-row hint", async () => {
+      await withAgentThinkingCommand(async (cmd, agentName) => {
+        const s = "at-sess-hint";
+        // No inherited snapshot: the hint promises the agent-file default.
+        let { ctx, comps } = makeCtx({ hasUI: true, sessionId: s });
+        let p = cmd.handler(agentName, ctx);
+        await tick();
+        let stage2 = comps[0];
+        assert.ok(stage2);
+        assert.equal(stage2.items[0].value, "default");
+        assert.equal(stage2.items[0].hint, `use high from ${agentName}`);
+        stage2.handleInput("\x1b");
+        await p;
+
+        // Inherited snapshot present: clearing the per-session entry falls
+        // back to IT (low), not to the frontmatter (high) — the hint must
+        // say so even while a session override is currently set.
+        testApi.setInheritedThinkingOverrides(new Map([[agentName, "low"]]));
+        testApi.setAgentThinkingOverride(s, agentName, "medium");
+        ({ ctx, comps } = makeCtx({ hasUI: true, sessionId: s }));
+        p = cmd.handler(agentName, ctx);
+        await tick();
+        stage2 = comps[0];
+        assert.ok(stage2);
+        assert.equal(stage2.items[0].value, "default");
+        assert.equal(stage2.items[0].hint, "use low (inherited from spawner)");
+        stage2.handleInput("\x1b");
+        await p;
       });
     });
   });

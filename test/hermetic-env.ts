@@ -10,7 +10,9 @@
  *
  * PI_SUBAGENT_MODEL_OVERRIDES is seeded the same way, into the module-level
  * inheritedModelOverrides snapshot, so an ambient value would leak into every
- * test that runs before the model-override suite resets it.
+ * test that runs before the model-override suite resets it. PI_SUBAGENT_THINKING_OVERRIDES
+ * is seeded into inheritedThinkingOverrides the exact same way and is
+ * scrubbed for the exact same reason.
  *
  * This module has no exports. Importing it for its side effect *before* the
  * extension module makes the whole test file hermetic with respect to those
@@ -26,6 +28,7 @@ for (const name of [
   "PI_SUBAGENT_AGENT",
   "PI_SUBAGENT_ALLOWED",
   "PI_SUBAGENT_MODEL_OVERRIDES",
+  "PI_SUBAGENT_THINKING_OVERRIDES",
 ]) {
   delete process.env[name];
 }

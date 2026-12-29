@@ -219,13 +219,24 @@ You are a specialized agent that does X...
 The model for a spawn is resolved in this order (first hit wins):
 
 1. **Explicit per-spawn `model` tool parameter** (or a chain step's own `model`)
-2. **`/agent_model` override** set for this agent name in the parent session
+2. **`/agent_model` override** set for this agent name in the parent session (see also [thinking resolution](#thinking-resolution) — `/agent_thinking` works the same way for the level)
 3. **Inherited per-agent overrides** — the `PI_SUBAGENT_MODEL_OVERRIDES` snapshot the spawner passes down, so `/agent_model` choices propagate into nested spawns
 4. **`model:` frontmatter** in the agent's `.md` file
 5. **The parent session's current model** (`provider/id`, read live from the extension context at spawn time) — this is the default path for the bundled agents. A parent that switched models via `/model` *before* spawning is reflected; a model switch does **not** propagate into an already-running child
 6. **Last resort:** if pi exposes no parent model to the extension (e.g. headless contexts), no `--model` flag is emitted and the child pi starts on its own configured default model
 
-By default the child runs in the parent's working directory, so the inherited `provider/id` resolves against the same model configuration the parent uses. An agent that sets `cwd:` (or a `cwd` spawn parameter — see [Role folders](#role-folders)) runs elsewhere instead, and when that directory has its own `.pi/agent/` config it becomes the child's agent dir — so a role folder must know the parent's model in its own `models.json` for an inherited custom-provider model to resolve there. `thinking:` is always the agent's own — the parent's thinking level is never inherited; it rides along as the `--model provider/id:level` shorthand, and if step 6 leaves the child with no resolved model at all it is passed as a standalone `--thinking <level>` flag, so a pi-launched child never silently drops it (`cli: claude` children do not receive `thinking:` at all). `cli: claude` agents are exempt from step 5 (Claude addresses models by its own names, so a pi `provider/id` reference there would be meaningless).
+By default the child runs in the parent's working directory, so the inherited `provider/id` resolves against the same model configuration the parent uses. An agent that sets `cwd:` (or a `cwd` spawn parameter — see [Role folders](#role-folders)) runs elsewhere instead, and when that directory has its own `.pi/agent/` config it becomes the child's agent dir — so a role folder must know the parent's model in its own `models.json` for an inherited custom-provider model to resolve there. `cli: claude` agents are exempt from step 5 (Claude addresses models by its own names, so a pi `provider/id` reference there would be meaningless).
+
+##### Thinking resolution
+
+The thinking level is resolved independently of the model, with the same relationship `/agent_model` has to `model:` — a session override **beats** the agent's own `thinking:` frontmatter:
+
+1. **`/agent_thinking` override** set for this agent name in the parent session — `/agent_thinking` (TUI: agent picker → level picker), `/agent_thinking <agent>` (level picker), `/agent_thinking <agent> <level>`; `default`/`reset` clears it back to the steps below. In-memory only, like `/agent_model` — never persisted to settings
+2. **Inherited per-agent overrides** — the `PI_SUBAGENT_THINKING_OVERRIDES` snapshot the spawner passes down, so `/agent_thinking` choices propagate into nested spawns
+3. **`thinking:` frontmatter** in the agent's `.md` file
+4. Otherwise nothing is emitted and the child pi keeps its own default level
+
+There is **no parent-thinking fallback** — the parent session's own thinking level is never inherited; only the per-agent override map propagates. Valid levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (the installed pi's own set). Levels are validated against that set only, never per model: pi exposes just a boolean `reasoning` flag per model and clamps an unsupported level itself at runtime. The resolved level rides along as the `--model provider/id:level` shorthand; if step 6 of model resolution leaves the child with no resolved model at all, or the resolved model id *contains a colon anywhere* — a `:level` suffix (e.g. `model: "provider/id:high"` passed as a tool param) or part of the id itself (e.g. an ollama tag like `ollama/qwen2.5:7b`) — the level goes on a standalone `--thinking <level>` instead — pi documents `--thinking` as overriding the suffix, and a double `provider/id:high:medium` never reaches argv. A pi-launched child therefore never silently drops the level (`cli: claude` children receive no thinking at all — `/agent_thinking` is a documented no-op there). Like the model, the level is snapshotted at spawn: a `/agent_thinking` change made after a child was spawned does not affect that child or its resume.
 
 ### session-mode
 

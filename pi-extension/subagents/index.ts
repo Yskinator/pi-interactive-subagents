@@ -47,6 +47,7 @@ import {
   type SubagentLoadout,
 } from "./session.ts";
 import { registerAgentModelCommand } from "./agent-model-command.ts";
+import { registerAgentThinkingCommand, isValidThinkingLevel } from "./agent-thinking-command.ts";
 import {
   type StatusSnapshot,
   type SubagentStatusState,
@@ -541,6 +542,148 @@ export function getMergedModelOverrides(sessionId: string | undefined): Record<s
   }
   for (const [k, v] of getAgentModelOverrideMap(sessionId)) merged[k] = v;
   return merged;
+}
+
+/**
+ * /agent_thinking overrides per spawner session: sessionId -> agent name ->
+ * thinking level ("off" | "minimal" | ... | "max"). In-memory only — like
+ * /agent_model, overrides apply to subagents spawned after they were set and
+ * reset on restart. Precedence mirrors the model overrides: a session
+ * thinking override BEATS the agent's own `thinking:` frontmatter. There is
+ * NO parent-thinking fallback — thinking is never inherited from the
+ * spawner's own level; only this per-agent override map propagates (through
+ * PI_SUBAGENT_THINKING_OVERRIDES, mirroring how model overrides propagate).
+ */
+const thinkingOverridesBySession = new Map<string, Map<string, string>>();
+
+function getAgentThinkingOverrideMap(sessionId: string | undefined): Map<string, string> {
+  if (!sessionId) return new Map();
+  let m = thinkingOverridesBySession.get(sessionId);
+  if (!m) {
+    m = new Map();
+    thinkingOverridesBySession.set(sessionId, m);
+  }
+  return m;
+}
+
+/**
+ * Parse the PI_SUBAGENT_THINKING_OVERRIDES env var (a JSON object of agent
+ * name -> thinking level) into a map, or undefined when unset/empty.
+ * Same shape/semantics as parseModelOverridesEnv (which see): malformed JSON
+ * is ignored — inherited overrides are a convenience for nested spawns,
+ * never a launch blocker. Values ARE filtered through pi's fixed level set:
+ * the spawner validated them when they were set, but this process cannot
+ * trust its environment — an inherited garbage level would otherwise reach
+ * argv fused into `--model provider/id:GARBAGE`, where pi's strict suffix
+ * parsing ("keep an invalid suffix as part of the id and fail") can degrade
+ * an otherwise-valid model. Dropping a bad entry falls back to the agent's
+ * frontmatter, which is always the safe outcome.
+ */
+export function parseThinkingOverridesEnv(
+  raw: string | undefined,
+): Map<string, string> | undefined {
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const out = new Map<string, string>();
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof v === "string" && isValidThinkingLevel(v)) out.set(k, v);
+  }
+  return out.size > 0 ? out : undefined;
+}
+
+// Overrides inherited from the spawner, seeded at module load (mirroring the
+// inheritedModelOverrides snapshot above). Subagent processes inherit the
+// spawner's thinking overrides as a snapshot taken at spawn time: a subagent
+// spawned before an override was set keeps the older snapshot (inherent to
+// in-memory state), and a subagent spawned after sees the new one.
+let inheritedThinkingOverrides: Map<string, string> | undefined = parseThinkingOverridesEnv(
+  process.env.PI_SUBAGENT_THINKING_OVERRIDES,
+);
+
+/** Test hook: replace the module-load inherited thinking-override snapshot. */
+function setInheritedThinkingOverrides(m: Map<string, string> | undefined): void {
+  inheritedThinkingOverrides = m;
+}
+
+/** Test hook: drop all per-session thinking overrides. */
+function resetAgentThinkingOverrides(): void {
+  thinkingOverridesBySession.clear();
+}
+
+/**
+ * Resolve the /agent_thinking override for an agent: the calling session's own
+ * override wins, then the spawner-inherited snapshot (nested spawn), then
+ * undefined (caller falls back to the agent file `thinking:` frontmatter).
+ */
+export function getAgentThinkingOverride(
+  sessionId: string | undefined,
+  agentName: string | undefined,
+): string | undefined {
+  if (!agentName) return undefined;
+  return (
+    getAgentThinkingOverrideMap(sessionId).get(agentName) ??
+    inheritedThinkingOverrides?.get(agentName)
+  );
+}
+
+/**
+ * Set (or clear with "default") this session's thinking override for an
+ * agent. `level` must be one of pi's valid thinking levels — the caller
+ * (the /agent_thinking command) validates against the fixed set exported by
+ * agent-thinking-command.ts. "default" removes the per-session entry so
+ * resolution falls back to the inherited snapshot, then the agent default.
+ */
+export function setAgentThinkingOverride(
+  sessionId: string | undefined,
+  agentName: string,
+  level: string,
+): void {
+  const m = getAgentThinkingOverrideMap(sessionId);
+  if (level === "default" || level === "reset") {
+    m.delete(agentName);
+  } else {
+    m.set(agentName, level);
+  }
+}
+
+/**
+ * Merged thinking-override map for the session (inherited snapshot +
+ * per-session entries, per-session winning) — what spawn/resume emit as
+ * PI_SUBAGENT_THINKING_OVERRIDES so nested spawns resolve the same levels.
+ */
+export function getMergedThinkingOverrides(sessionId: string | undefined): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (inheritedThinkingOverrides) {
+    for (const [k, v] of inheritedThinkingOverrides) merged[k] = v;
+  }
+  for (const [k, v] of getAgentThinkingOverrideMap(sessionId)) merged[k] = v;
+  return merged;
+}
+
+/**
+ * Spawn-site seam for thinking resolution (exposed via __test__): reads the
+ * two LIVE layers — the calling session's per-session override map, then the
+ * spawner-inherited snapshot — and hands them to resolveEffectiveThinking in
+ * that order. Unit-testing through this seam protects the argument wiring at
+ * the site that actually builds a spawn: swapping the two layers there would
+ * silently invert session-vs-inherited precedence for every child.
+ */
+function resolveSpawnThinking(
+  sessionId: string | undefined,
+  agentName: string | undefined,
+  agentFrontmatterThinking: string | undefined,
+): string | undefined {
+  return resolveEffectiveThinking(
+    agentName ? getAgentThinkingOverrideMap(sessionId).get(agentName) : undefined,
+    agentName ? inheritedThinkingOverrides?.get(agentName) : undefined,
+    agentFrontmatterThinking,
+  );
 }
 
 function getBundledAgentsDir(): string {
@@ -2676,8 +2819,26 @@ function applySandboxToParts(
   opts: { artifactDir: string; name: string; id?: string },
 ): void {
   if (loadout.model) {
-    const model = loadout.thinking ? `${loadout.model}:${loadout.thinking}` : loadout.model;
-    parts.push("--model", shellEscape(model));
+    // Thinking rides on the model as the documented `provider/id:level`
+    // shorthand — EXCEPT when the model string already contains a colon of
+    // its own. That colon may be a `:level` suffix (e.g. someone passed
+    // `model: "provider/id:high"` as a tool param) or part of the id itself
+    // (e.g. an ollama tag like `ollama/qwen2.5:7b`); the guard treats both
+    // the same, and the safer way. pi splits a `:level` suffix at the LAST
+    // colon and strips stacked suffixes recursively, so naively appending a
+    // second level could yield `provider/id:high:medium` and mis-split (and
+    // for tag-style colons the fused string only survives by accident).
+    // pi documents `--thinking` as overriding a `--model` suffix (verified:
+    // main.js uses the suffix only when `parsed.thinking` is unset), so in
+    // that case emit the model with its own suffix plus a standalone
+    // `--thinking` — which wins — and no double suffix ever reaches argv.
+    if (loadout.thinking && loadout.model.includes(":")) {
+      parts.push("--model", shellEscape(loadout.model));
+      parts.push("--thinking", shellEscape(loadout.thinking));
+    } else {
+      const model = loadout.thinking ? `${loadout.model}:${loadout.thinking}` : loadout.model;
+      parts.push("--model", shellEscape(model));
+    }
   } else if (loadout.thinking) {
     // No model resolved, but a thinking level is configured: pi's standalone
     // --thinking flag (validated in its args parser) keeps the level from
@@ -4045,7 +4206,43 @@ export const __test__ = {
   modelOverridesBySession,
   setInheritedModelOverrides,
   resetAgentModelOverrides,
+  // /agent_thinking internals (unit-test hooks)
+  parseThinkingOverridesEnv,
+  getAgentThinkingOverride,
+  setAgentThinkingOverride,
+  getMergedThinkingOverrides,
+  thinkingOverridesBySession,
+  setInheritedThinkingOverrides,
+  resetAgentThinkingOverrides,
+  getAgentThinkingOverrideMap,
+  resolveEffectiveThinking,
+  resolveSpawnThinking,
+  buildResumeOverrideEnvParts,
 };
+
+/**
+ * Resume env parts for the per-agent override snapshots a loadout carries
+ * (model + thinking). The loadout is the spawn-time source of truth: these
+ * parts reflect the SNAPSHOT, never the live override maps, and are omitted
+ * entirely when the snapshot is empty/absent (an old loadout predating
+ * thinkingOverrides simply omits the thinking part). Exposed via __test__ so
+ * the resume replay contract — emit iff the snapshot is non-empty, from the
+ * snapshot — is guarded by a test, not just by code reading.
+ */
+function buildResumeOverrideEnvParts(loadout: SubagentLoadout): string[] {
+  const parts: string[] = [];
+  if (loadout.modelOverrides && Object.keys(loadout.modelOverrides).length > 0) {
+    parts.push(
+      `PI_SUBAGENT_MODEL_OVERRIDES=${shellEscape(JSON.stringify(loadout.modelOverrides))}`,
+    );
+  }
+  if (loadout.thinkingOverrides && Object.keys(loadout.thinkingOverrides).length > 0) {
+    parts.push(
+      `PI_SUBAGENT_THINKING_OVERRIDES=${shellEscape(JSON.stringify(loadout.thinkingOverrides))}`,
+    );
+  }
+  return parts;
+}
 
 function startWidgetRefresh() {
   if (widgetInterval) return;
@@ -4086,6 +4283,29 @@ export function resolveEffectiveModel(
 }
 
 /**
+ * Thinking-level precedence for a spawn (exported for tests) — the strict
+ * clone of the /agent_model relationship, with one difference: there is NO
+ * parent-thinking fallback (the spawner's own thinking level is never
+ * inherited; only the per-agent override map is, via the inherited snapshot).
+ *   this session's /agent_thinking override
+ *   > the snapshot inherited from the spawner (nested spawn)
+ *   > the agent file `thinking:` frontmatter
+ *   > undefined — no level is emitted and the child pi keeps its own default
+ *
+ * Resolved AT SPAWN (in launchSubagent, not in applySandboxToParts) so the
+ * spawn-snapshot semantics hold: the resolved level lands in
+ * `loadout.thinking` and the resume path replays it for free, exactly like
+ * the model does.
+ */
+export function resolveEffectiveThinking(
+  sessionOverride: string | undefined,
+  inheritedOverride: string | undefined,
+  agentThinking: string | undefined,
+): string | undefined {
+  return sessionOverride ?? inheritedOverride ?? agentThinking;
+}
+
+/**
  * Launch a subagent: creates the multiplexer pane, builds the command, and
  * sends it. Returns a RunningSubagent — does NOT poll.
  *
@@ -4115,7 +4335,18 @@ async function launchSubagent(
   );
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
-  const effectiveThinking = agentDefs?.thinking;
+  // Thinking resolution — the /agent_thinking analogue of the model chain
+  // above (see resolveEffectiveThinking): session override > inherited
+  // snapshot > agent frontmatter > undefined. Deliberately resolved HERE, at
+  // spawn, and stored as the RESULT in loadout.thinking: applySandboxToParts
+  // keeps fusing it into `--model provider/id:level` off the snapshot, so a
+  // later resume replays the spawn-time value without re-reading live state.
+  // The per-session and inherited layers are read apart (inside
+  // resolveSpawnThinking) so the resolver sees its full precedence chain,
+  // with the session layer wired to argument 1. `cli: claude` children receive no thinking at all (the Claude
+  // branch below emits no thinking flag and persists no loadout), so the
+  // override is a documented no-op there — computed uniformly, simply unused.
+  const effectiveThinking = resolveSpawnThinking(sessionId, params.agent, agentDefs?.thinking);
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
 
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -4308,6 +4539,8 @@ async function launchSubagent(
   // later resume can re-emit the same PI_SUBAGENT_MODEL_OVERRIDES for this
   // subagent's own nested spawns.
   const modelOverrides = getMergedModelOverrides(sessionId);
+  // Same for the thinking overrides (PI_SUBAGENT_THINKING_OVERRIDES).
+  const thinkingOverrides = getMergedThinkingOverrides(sessionId);
 
   // Snapshot the fully-resolved sandbox beside the session file so a later
   // `subagent_message({ name })` resume can replay the exact same
@@ -4325,6 +4558,7 @@ async function launchSubagent(
     cwd: effectiveCwd ?? null,
     agentDir: resolvedAgentDir,
     modelOverrides: Object.keys(modelOverrides).length > 0 ? modelOverrides : null,
+    thinkingOverrides: Object.keys(thinkingOverrides).length > 0 ? thinkingOverrides : null,
     // Persisted so a resume rebuilds the same block and replays the same
     // position; the block itself is injected by applySandboxToParts().
     chain: chainContext ?? null,
@@ -4347,6 +4581,9 @@ async function launchSubagent(
   }
   if (Object.keys(modelOverrides).length > 0) {
     envParts.push(`PI_SUBAGENT_MODEL_OVERRIDES=${shellEscape(JSON.stringify(modelOverrides))}`);
+  }
+  if (Object.keys(thinkingOverrides).length > 0) {
+    envParts.push(`PI_SUBAGENT_THINKING_OVERRIDES=${shellEscape(JSON.stringify(thinkingOverrides))}`);
   }
   envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
   if (params.agent) {
@@ -5715,14 +5952,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         if (loadout.spawnable && loadout.spawnable.length > 0) {
           resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
         }
-        // Replay the snapshot's model overrides (NOT the live parent map — the
-        // loadout is the spawn-time source of truth) so the resumed process
-        // keeps the same nested-spawn model semantics it originally ran with.
-        if (loadout.modelOverrides && Object.keys(loadout.modelOverrides).length > 0) {
-          resumeEnvParts.push(
-            `PI_SUBAGENT_MODEL_OVERRIDES=${shellEscape(JSON.stringify(loadout.modelOverrides))}`,
-          );
-        }
+        // Replay the snapshots' per-agent overrides (model + thinking) —
+        // NOT the live maps; the loadout is the spawn-time source of truth
+        // so a resumed process keeps the nested-spawn semantics it originally
+        // ran with, and a post-spawn /agent_model or /agent_thinking change
+        // never reaches it. See buildResumeOverrideEnvParts.
+        resumeEnvParts.push(...buildResumeOverrideEnvParts(loadout));
         if (loadout.agent) {
           resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
         }
@@ -6015,6 +6250,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         ? models.map((m) => `${m.provider}/${m.id}`)
         : undefined;
     },
+  });
+
+  // /agent_thinking command — change the thinking level a named sub-agent
+  // uses for the rest of this session (in-memory, like /agent_model).
+  // Overrides propagate to nested spawns via PI_SUBAGENT_THINKING_OVERRIDES
+  // at spawn time.
+  registerAgentThinkingCommand(pi, {
+    listAgents: () =>
+      discoverAgentDefinitions().map((a) => ({ name: a.name, thinking: a.thinking })),
+    getOverride: getAgentThinkingOverride,
+    getSessionOverride: (sessionId, agentName) =>
+      agentName ? getAgentThinkingOverrideMap(sessionId).get(agentName) : undefined,
+    getInheritedOverride: (sessionId, agentName) =>
+      agentName ? inheritedThinkingOverrides?.get(agentName) : undefined,
+    setOverride: setAgentThinkingOverride,
   });
 
   // ── subagent_result message renderer ──

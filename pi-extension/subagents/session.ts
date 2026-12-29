@@ -144,6 +144,17 @@ export interface SubagentLoadout {
    */
   modelOverrides?: Record<string, string> | null;
   /**
+   * Snapshot of the spawner session's /agent_thinking overrides (agent name
+   * -> thinking level) at spawn time, or null when there were none. Resume
+   * re-emits this as PI_SUBAGENT_THINKING_OVERRIDES (the child's own
+   * thinking level itself is already snapshotted in `thinking`), so a
+   * resumed subagent's nested spawns keep the same semantics as at original
+   * spawn. Like `modelOverrides`, the live parent map is deliberately NOT
+   * re-read. Backward compatible: loadouts written before this field existed
+   * simply lack it; treat undefined as empty.
+   */
+  thinkingOverrides?: Record<string, string> | null;
+  /**
    * Chain position when this subagent was launched as a chain step, or null /
    * absent for ordinary spawns. Resume replays it as the PI_SUBAGENT_CHAIN_*
    * env vars and re-injects the same `## Chain context` system-prompt block, so
