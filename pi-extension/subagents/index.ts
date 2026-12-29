@@ -632,7 +632,7 @@ function positiveWindow(value: number | undefined): number | undefined {
  *    `find(provider, id)` lookup, falling back to filtering `getAll()`;
  *  - a bare id is only trusted when EXACTLY one registry model has that id —
  *    the same id can exist under two providers with different windows (e.g.
- *    `qwen3.8-27b` under both `vllm` and `llama.cpp`).
+ *    `qwen3.8-flash-next` under both `radiance` and a cloud provider).
  * Returns undefined for a miss or an ambiguous entry, so the caller can fall
  * back to the name table.
  */
@@ -667,7 +667,7 @@ function registryContextWindow(
 /**
  * Context-window size for the usage gauge. Resolution order: the model registry
  * (when supplied) first — a declared `contextWindow` is authoritative for models
- * the name table cannot guess (vllm/qwen, llama.cpp builds, …) — then the name
+ * the name table cannot guess (radiance/qwen, quantized builds, …) — then the name
  * table below, then undefined (rendered as a window-less "Nk ctx" label).
  *
  * The render path has no `ExtensionContext`, so callers pass the `latestCtx`

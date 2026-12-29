@@ -159,11 +159,11 @@ Text that arrives in the pane of a parked child is not lost either -- that is th
 
 | Agent | Model | Tools | Role |
 | ----- | ----- | ----- | ---- |
-| **scout** | `vllm/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `vllm/qwen3.8-flash-next` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **planner** | `vllm/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` + spawning | Concrete implementation plans (Goal / Plan / Files to Modify / Risks); may spawn `scout` to gather context |
-| **worker** | `vllm/qwen3.8-flash-next` | `read`, `write`, `edit`, `bash` + spawning | General implementer; may spawn `scout`, `planner`, and `reviewer` |
-| **reviewer** | `vllm/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls`, `bash` (read-only) | Code review: diff/changed files → structured findings (Critical / Warnings / Suggestions) |
+| **scout** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **researcher** | `radiance/qwen3.8-flash-next` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **planner** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` + spawning | Concrete implementation plans (Goal / Plan / Files to Modify / Risks); may spawn `scout` to gather context |
+| **worker** | `radiance/qwen3.8-flash-next` | `read`, `write`, `edit`, `bash` + spawning | General implementer; may spawn `scout`, `planner`, and `reviewer` |
+| **reviewer** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls`, `bash` (read-only) | Code review: diff/changed files → structured findings (Critical / Warnings / Suggestions) |
 
 All five are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`). The `reviewer` is the natural middle step of a `worker → reviewer → worker` [chain](#chains), and a `planner` in front of a `worker` (e.g. `[{agent: "planner", …}, {agent: "worker", task: "Execute the plan"}]`) turns a vague brief into a plan, then a verbatim execution.
 
@@ -184,7 +184,7 @@ Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global).
 ---
 name: my-agent
 description: Does something specific
-model: vllm/qwen3.8-flash-next
+model: radiance/qwen3.8-flash-next
 thinking: medium
 tools: read, edit, write, safe_bash, web_search
 session-mode: lineage-only
@@ -280,7 +280,7 @@ tmux new -A -s pi 'pi'
 
 ## Acknowledgements
 
-Forker from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). I've since added sub-agent chains, a reviewer agents, and bundled web search tools. I yoinked the last two from here [amosblomqviest/pi-config](https://github.com/amosblomqvist/pi-config/) and tweaked them to suit my needs. I also made the sub-agents use my local vllm server instead of cloud models and made the sub-agent ask questions tool blocking instead of async.
+Forker from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). I've since added sub-agent chains, a reviewer agents, and bundled web search tools. I yoinked the last two from here [amosblomqviest/pi-config](https://github.com/amosblomqvist/pi-config/) and tweaked them to suit my needs. I also made the sub-agents use my local radiance server instead of cloud models and made the sub-agent ask questions tool blocking instead of async.
 amosblomqviest/pi-interactive-subagents was forked from from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
 
 ## License
