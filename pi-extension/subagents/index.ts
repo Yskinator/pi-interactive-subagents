@@ -667,7 +667,7 @@ function registryContextWindow(
 /**
  * Context-window size for the usage gauge. Resolution order: the model registry
  * (when supplied) first — a declared `contextWindow` is authoritative for models
- * the name table cannot guess (radiance/qwen, quantized builds, …) — then the name
+ * the name table cannot guess (custom-provider models, quantized builds, …) — then the name
  * table below, then undefined (rendered as a window-less "Nk ctx" label).
  *
  * The render path has no `ExtensionContext`, so callers pass the `latestCtx`
@@ -1724,7 +1724,7 @@ interface ChainStepRunResult {
 
 type ChainStepRunner = (
   step: { agent: string; task: string; name: string; model?: string; cwd?: string },
-  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
+  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string; model?: { provider: string; id: string } },
   parentArtifactDir: string,
   pi: ExtensionAPI,
   signal: AbortSignal,
@@ -1803,7 +1803,7 @@ const chainHooks: { runStep: ChainStepRunner } = {
  */
 async function runChain(
   chain: ActiveChain,
-  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
+  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string; model?: { provider: string; id: string } },
   parentArtifactDir: string,
   pi: ExtensionAPI,
 ): Promise<void> {
@@ -2017,7 +2017,7 @@ function startChain(
   permittedSet: Set<string>,
   permittedList: string,
   currentAgent: string | undefined,
-  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
+  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string; model?: { provider: string; id: string } },
   pi: ExtensionAPI,
 ): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> } {
   const chainSteps = params.chain ?? [];
@@ -2558,6 +2558,13 @@ function applySandboxToParts(
   if (loadout.model) {
     const model = loadout.thinking ? `${loadout.model}:${loadout.thinking}` : loadout.model;
     parts.push("--model", shellEscape(model));
+  } else if (loadout.thinking) {
+    // No model resolved, but a thinking level is configured: pi's standalone
+    // --thinking flag (validated in its args parser) keeps the level from
+    // being silently dropped — it applies to whatever model the child ends
+    // up on. With the parent-model fallback in resolveEffectiveModel this is
+    // the rare headless/no-ctx.model case.
+    parts.push("--thinking", shellEscape(loadout.thinking));
   }
 
   const promptFileSuffix = (opts.name ?? "")
@@ -3802,6 +3809,7 @@ export const __test__ = {
   resolveEffectiveSessionMode,
   resolveLaunchBehavior,
   resolveEffectiveInteractive,
+  resolveEffectiveModel,
   buildSubagentToolAllowlist,
   applySandboxToParts,
   buildPiPromptArgs,
@@ -3914,6 +3922,35 @@ function startWidgetRefresh() {
 }
 
 /**
+ * Model resolution precedence for a spawn (exported for tests):
+ *   explicit per-spawn tool param
+ *   > this session's /agent_model override (its own per-session entries, then
+ *     the snapshot inherited from the spawner — this is what propagates
+ *     overrides into nested spawns)
+ *   > the agent file `model:` frontmatter
+ *   > the model the parent session is using right now (provider/id) — read
+ *     live at spawn time, so a parent that switched via /model before
+ *     spawning is reflected; it does NOT propagate into an already-running
+ *     child
+ *   > undefined — no --model flag is emitted and the child pi starts on its
+ *     own configured default model (the last-resort case: headless / no
+ *     ctx.model available to the extension).
+ */
+export function resolveEffectiveModel(
+  paramsModel: string | undefined,
+  sessionOverride: string | undefined,
+  agentModel: string | undefined,
+  parentModel: { provider: string; id: string } | undefined,
+): string | undefined {
+  return (
+    paramsModel ??
+    sessionOverride ??
+    agentModel ??
+    (parentModel ? `${parentModel.provider}/${parentModel.id}` : undefined)
+  );
+}
+
+/**
  * Launch a subagent: creates the multiplexer pane, builds the command, and
  * sends it. Returns a RunningSubagent — does NOT poll.
  *
@@ -3921,7 +3958,7 @@ function startWidgetRefresh() {
  */
 async function launchSubagent(
   params: typeof SubagentParams.static,
-  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
+  ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string; model?: { provider: string; id: string } },
   options?: { surface?: string; chainContext?: SubagentChainContext },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
@@ -3929,14 +3966,18 @@ async function launchSubagent(
 
   const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   const sessionId = ctx.sessionManager.getSessionId();
-  // Model resolution: explicit tool param > this session's /agent_model
-  // override (its own per-session entries, then the snapshot inherited from
-  // the spawner — this is what propagates overrides into nested spawns) >
-  // the agent file default.
-  const effectiveModel =
-    params.model ??
-    (params.agent ? getAgentModelOverride(sessionId, params.agent) : undefined) ??
-    agentDefs?.model;
+  // Model resolution — see resolveEffectiveModel for the full precedence
+  // chain (explicit param > /agent_model override > agent frontmatter >
+  // parent session's current model > pi's own default).
+  const effectiveModel = resolveEffectiveModel(
+    params.model,
+    params.agent ? getAgentModelOverride(sessionId, params.agent) : undefined,
+    agentDefs?.model,
+    // Claude CLI agents address models by Claude's own names — a pi
+    // provider/id reference is meaningless there, so the parent-model
+    // fallback applies only to pi-launched children.
+    agentDefs?.cli === "claude" ? undefined : ctx.model,
+  );
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
   const effectiveThinking = agentDefs?.thinking;

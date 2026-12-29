@@ -3,7 +3,6 @@ name: worker
 description: General-purpose worker — reads, writes, and edits code
 tools: read, write, edit, bash
 subagent_agents: scout, planner, reviewer
-model: radiance/qwen3.8-flash-next
 thinking: medium
 system-prompt: append
 auto-exit: true

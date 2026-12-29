@@ -1474,6 +1474,78 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("applySandboxToParts emits standalone --thinking when no model resolved", () => {
+    withTempDir((d) => {
+      const parts: string[] = [];
+      testApi.applySandboxToParts(
+        parts,
+        {
+          agent: "reviewer",
+          toolAllowlist: null,
+          model: null,
+          thinking: "xhigh",
+          systemPromptMode: null,
+          identity: null,
+          spawnable: null,
+          autoExit: true,
+          cwd: null,
+          agentDir: null,
+        },
+        { artifactDir: d, name: "reviewer" },
+      );
+      // The declared thinking level must survive the no-model case instead
+      // of being silently dropped with the --model :level shorthand.
+      assert.ok(!parts.includes("--model"), "expected no --model");
+      const idx = parts.indexOf("--thinking");
+      assert.ok(idx >= 0, "expected standalone --thinking");
+      // The value is shell-escaped (single-quoted), like every other flag value.
+      assert.ok(parts[idx + 1].includes("xhigh"), "expected the thinking level as the --thinking value");
+    });
+  });
+
+  it("applySandboxToParts emits neither --model nor --thinking when both are absent", () => {
+    withTempDir((d) => {
+      const parts: string[] = [];
+      testApi.applySandboxToParts(
+        parts,
+        {
+          agent: null,
+          toolAllowlist: null,
+          model: null,
+          thinking: null,
+          systemPromptMode: null,
+          identity: null,
+          spawnable: null,
+          autoExit: false,
+          cwd: null,
+          agentDir: null,
+        },
+        { artifactDir: d, name: "plain" },
+      );
+      assert.ok(!parts.includes("--model"), "expected no --model");
+      assert.ok(!parts.includes("--thinking"), "expected no --thinking");
+    });
+  });
+
+  it("resolveEffectiveModel resolves the parent session model only as the last fallback", () => {
+    const parent = { provider: "anthropic", id: "claude-sonnet-4-5" };
+    // Full precedence chain: explicit param > /agent_model override >
+    // agent frontmatter > parent model > undefined.
+    assert.equal(
+      testApi.resolveEffectiveModel("explicit/m", "override/m", "agent/m", parent),
+      "explicit/m",
+    );
+    assert.equal(testApi.resolveEffectiveModel(undefined, "override/m", "agent/m", parent), "override/m");
+    assert.equal(testApi.resolveEffectiveModel(undefined, undefined, "agent/m", parent), "agent/m");
+    assert.equal(
+      testApi.resolveEffectiveModel(undefined, undefined, undefined, parent),
+      "anthropic/claude-sonnet-4-5",
+    );
+    // No parent model available (headless / no ctx.model): stay undefined so
+    // no --model flag is emitted and pi's own default applies.
+    assert.equal(testApi.resolveEffectiveModel(undefined, undefined, undefined, undefined), undefined);
+  });
+
   it("buildPiPromptArgs inserts separator for artifact-backed launches with skills", () => {
     assert.deepEqual(
       testApi.buildPiPromptArgs({ effectiveSkills: "review,lint", taskDelivery: "artifact", taskArg: "@artifact.md" }),

@@ -3,7 +3,6 @@ name: planner
 description: Creates implementation plans from requirements and codebase context
 tools: read, grep, find, ls
 subagent_agents: scout
-model: radiance/qwen3.8-flash-next
 thinking: medium
 system-prompt: append
 auto-exit: true

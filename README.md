@@ -49,7 +49,7 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `agent` | string | required (single mode) | Which agent to spawn (must be known and permitted) |
 | `task` | string | required (single mode) | Task prompt |
 | `name` | string | agent name | Display name for the pane and widget. Must be unique **within your session**. A **defaulted** name is auto-suffixed (`scout`, `scout-2`, …). An **explicit** name is never renamed: if a running sub-agent, an in-flight spawn, a chain, a pending chain step, or the registry **of this session** already holds it, the call is **rejected** with `Sub-agent name "x" is already in use. Choose a different name.` and you pick another name — a sub-agent of another session in the same process never blocks a name here. In chain mode this names the **chain** (its steps get their own names) under exactly the same rule |
-| `model` | string | agent's model | Override the model for this spawn |
+| `model` | string | agent's `model:` frontmatter, else parent session model | Override the model for this spawn |
 | `cwd` | string | agent's `cwd` | Working directory (see [Role folders](#role-folders)) |
 | `chain` | `{agent, task, name?, model?, cwd?}[]` | — | Run a sequence of subagents one after another instead of a single spawn (see [Chains](#chains)) |
 
@@ -159,13 +159,13 @@ Text that arrives in the pane of a parked child is not lost either -- that is th
 
 | Agent | Model | Tools | Role |
 | ----- | ----- | ----- | ---- |
-| **scout** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `radiance/qwen3.8-flash-next` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **planner** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls` + spawning | Concrete implementation plans (Goal / Plan / Files to Modify / Risks); may spawn `scout` to gather context |
-| **worker** | `radiance/qwen3.8-flash-next` | `read`, `write`, `edit`, `bash` + spawning | General implementer; may spawn `scout`, `planner`, and `reviewer` |
-| **reviewer** | `radiance/qwen3.8-flash-next` | `read`, `grep`, `find`, `ls`, `bash` (read-only) | Code review: diff/changed files → structured findings (Critical / Warnings / Suggestions) |
+| **scout** | inherited (session model) | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **researcher** | inherited (session model) | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **planner** | inherited (session model) | `read`, `grep`, `find`, `ls` + spawning | Concrete implementation plans (Goal / Plan / Files to Modify / Risks); may spawn `scout` to gather context |
+| **worker** | inherited (session model) | `read`, `write`, `edit`, `bash` + spawning | General implementer; may spawn `scout`, `planner`, and `reviewer` |
+| **reviewer** | inherited (session model) | `read`, `grep`, `find`, `ls`, `bash` (read-only) | Code review: diff/changed files → structured findings (Critical / Warnings / Suggestions) |
 
-All five are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`). The `reviewer` is the natural middle step of a `worker → reviewer → worker` [chain](#chains), and a `planner` in front of a `worker` (e.g. `[{agent: "planner", …}, {agent: "worker", task: "Execute the plan"}]`) turns a vague brief into a plan, then a verbatim execution.
+All five are autonomous (`auto-exit: true`), carry their identity in the system prompt (`system-prompt: append`), and declare **no `model:`** — each runs on whatever model the parent session is using when it is spawned (see [model resolution](#model-resolution)). Only `thinking:` levels are pinned per agent (`xhigh` for the reviewer, `medium` for the rest). The `reviewer` is the natural middle step of a `worker → reviewer → worker` [chain](#chains), and a `planner` in front of a `worker` (e.g. `[{agent: "planner", …}, {agent: "worker", task: "Execute the plan"}]`) turns a vague brief into a plan, then a verbatim execution.
 
 ### Bundled web tools
 
@@ -184,7 +184,6 @@ Place a `.md` file in `.pi/agents/` (project) or `~/.pi/agent/agents/` (global).
 ---
 name: my-agent
 description: Does something specific
-model: radiance/qwen3.8-flash-next
 thinking: medium
 tools: read, edit, write, safe_bash, web_search
 session-mode: lineage-only
@@ -194,14 +193,16 @@ auto-exit: true
 You are a specialized agent that does X...
 ```
 
+`model:` is **optional** and deliberately omitted here: without it the agent runs on the model the parent session is using at spawn time. Add `model: provider/id` only to pin this agent to a specific model regardless of the parent.
+
 ### Frontmatter reference
 
 | Field | Type | Description |
 | ----- | ---- | ----------- |
 | `name` | string | Agent name (used in `agent: "my-agent"`) |
 | `description` | string | Shown in `subagents_list` |
-| `model` | string | Default model |
-| `thinking` | string | `minimal`, `low`, `medium`, or `high` |
+| `model` | string | Model for this agent. **Optional** — when omitted the model is inherited from the parent session (see below) |
+| `thinking` | string | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
 | `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagent_stop`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
 | `skills` | string | Comma-separated skill names to auto-load |
@@ -212,6 +213,19 @@ You are a specialized agent that does X...
 | `cwd` | string | Default working directory |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`; still spawnable by explicit name |
 | `cli` | string | `claude` runs the agent via the Claude Code CLI instead of pi |
+
+#### Model resolution
+
+The model for a spawn is resolved in this order (first hit wins):
+
+1. **Explicit per-spawn `model` tool parameter** (or a chain step's own `model`)
+2. **`/agent_model` override** set for this agent name in the parent session
+3. **Inherited per-agent overrides** — the `PI_SUBAGENT_MODEL_OVERRIDES` snapshot the spawner passes down, so `/agent_model` choices propagate into nested spawns
+4. **`model:` frontmatter** in the agent's `.md` file
+5. **The parent session's current model** (`provider/id`, read live from the extension context at spawn time) — this is the default path for the bundled agents. A parent that switched models via `/model` *before* spawning is reflected; a model switch does **not** propagate into an already-running child
+6. **Last resort:** if pi exposes no parent model to the extension (e.g. headless contexts), no `--model` flag is emitted and the child pi starts on its own configured default model
+
+By default the child runs in the parent's working directory, so the inherited `provider/id` resolves against the same model configuration the parent uses. An agent that sets `cwd:` (or a `cwd` spawn parameter — see [Role folders](#role-folders)) runs elsewhere instead, and when that directory has its own `.pi/agent/` config it becomes the child's agent dir — so a role folder must know the parent's model in its own `models.json` for an inherited custom-provider model to resolve there. `thinking:` is always the agent's own — the parent's thinking level is never inherited; it rides along as the `--model provider/id:level` shorthand, and if step 6 leaves the child with no resolved model at all it is passed as a standalone `--thinking <level>` flag, so a pi-launched child never silently drops it (`cli: claude` children do not receive `thinking:` at all). `cli: claude` agents are exempt from step 5 (Claude addresses models by its own names, so a pi `provider/id` reference there would be meaningless).
 
 ### session-mode
 
@@ -280,7 +294,7 @@ tmux new -A -s pi 'pi'
 
 ## Acknowledgements
 
-Forker from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). I've since added sub-agent chains, a reviewer agents, and bundled web search tools. I yoinked the last two from here [amosblomqviest/pi-config](https://github.com/amosblomqvist/pi-config/) and tweaked them to suit my needs. I also made the sub-agents use my local radiance server instead of cloud models and made the sub-agent ask questions tool blocking instead of async.
+Forker from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents). I've since added sub-agent chains, a reviewer agents, and bundled web search tools. I yoinked the last two from here [amosblomqviest/pi-config](https://github.com/amosblomqvist/pi-config/) and tweaked them to suit my needs. I also made the sub-agent ask questions tool blocking instead of async (the bundled agents previously ran on a fixed local model and now inherit the parent session's model).
 amosblomqviest/pi-interactive-subagents was forked from from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
 
 ## License
